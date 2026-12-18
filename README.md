@@ -11,7 +11,7 @@ Views a Markdown file in a normal text editor view with syntax colored headings,
 Day to day, that means:
 
 - Open, save and save as, like any editor. 
-- Edit, preview, or split the window in two (edit and preview). Horizonatl or vertical modes.
+- Edit, preview, or split the window in two (edit and preview). Horizontal or vertical modes.
 - Select the font for the editor view.
 - Optional line numbers, if toggled.
 - Follows your GTK theme, so a dark desktop gets a dark editor and a dark preview. If you want to force dark or flashbang, there's a View menu option.
@@ -72,7 +72,7 @@ Keyboard shortcuts:
 
 The View menu has the font chooser, the line numbers toggle and the theme setting. Help > About shows the version.
 
-Your choices are saved in `~/.config/maderp/config.json`, so they're there the next time you open it.
+maderp remembers the layout you used last, along with your font, theme and line numbers setting. They're saved in `~/.config/maderp/config.json`. A new window, or a file you open later, starts in the last layout you picked. Windows that are already open keep the layout they have.
 
 ## Rough edges
 

@@ -2,6 +2,18 @@
 
 Versions follow semantic versioning. Each release is a zip named maderp-X.Y.Z.zip.
 
+## 0.6.1
+
+- README rewritten in the author's own words. It still covers the remembered
+  layout from 0.6.0.
+
+## 0.6.0
+
+- The layout you used last (editor, preview, or either split) is remembered.
+  New windows and newly opened files start in it.
+- Settings are now saved one key at a time, so changing a setting in one window
+  can't overwrite a different setting changed in another.
+
 ## 0.5.2
 
 - Release zips no longer wrap everything in a folder. They unpack straight

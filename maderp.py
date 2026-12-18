@@ -61,7 +61,7 @@ except ImportError:
     except ImportError:
         md_to_html = None
 
-__version__ = "0.5.2"
+__version__ = "0.6.1"
 APP_NAME = "maderp"
 APP_DESCRIPTION = "Markdown editor and previewer"
 REPO_URL = "https://github.com/z-tb/maderp"
@@ -69,10 +69,12 @@ _CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")
 CONFIG_PATH = os.path.join(_CONFIG_HOME, "maderp", "config.json")
 # Settings from before the rename (read once if there is no new config yet).
 LEGACY_CONFIG_PATH = os.path.join(_CONFIG_HOME, "gtk-md-editor", "config.json")
+VIEW_MODES = ("markdown", "preview", "split-v", "split-h")
 DEFAULT_CONFIG = {
     "font": "Monospace 11",
     "theme": "system",  # system | dark | light
     "line_numbers": False,
+    "view_mode": "markdown",  # markdown | preview | split-v | split-h
 }
 
 PAGE_TEMPLATE = """<!doctype html>
@@ -112,6 +114,8 @@ def load_config():
             cfg["theme"] = data["theme"]
         if isinstance(data.get("line_numbers"), bool):
             cfg["line_numbers"] = data["line_numbers"]
+        if data.get("view_mode") in VIEW_MODES:
+            cfg["view_mode"] = data["view_mode"]
     except (OSError, ValueError):
         pass
     return cfg
@@ -124,6 +128,23 @@ def save_config(cfg):
             json.dump(cfg, fh, indent=2)
     except OSError:
         pass
+
+
+def save_setting(cfg, key):
+    """Save one setting. Re-reads the file first so a change made in another
+    window (they all share one config) isn't overwritten by this window's older copy."""
+    data = None
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            data = None
+    except (OSError, ValueError):
+        pass
+    if data is None:  # no config yet (or first save after the rename): start from what we have
+        data = dict(cfg)
+    data[key] = cfg[key]
+    save_config(data)
 
 
 class PlainPreview(Gtk.ScrolledWindow):
@@ -357,7 +378,12 @@ class EditorWindow(Gtk.Window):
         self._update_title()
         self._update_status()
         self.show_all()
-        self._apply_view_mode("markdown")  # show_all() revealed the preview; hide it
+        # show_all() revealed both panes. Start in the layout used last time.
+        saved = self.config["view_mode"]
+        if saved == "markdown":
+            self._apply_view_mode(saved)  # hides the preview; the menu already shows Markdown
+        else:
+            self._mode_items[saved].set_active(True)  # fires the normal mode switch
         self._sync_preview_colors()
 
         if path:
@@ -489,7 +515,7 @@ class EditorWindow(Gtk.Window):
             font = dlg.get_font()
             if font:
                 self.config["font"] = font
-                save_config(self.config)
+                save_setting(self.config, "font")
                 self._apply_font()
         dlg.destroy()
 
@@ -521,7 +547,7 @@ class EditorWindow(Gtk.Window):
 
     def _on_ln_toggled(self, item):
         self.config["line_numbers"] = item.get_active()
-        save_config(self.config)
+        save_setting(self.config, "line_numbers")
         self._apply_line_numbers()
 
     def _on_ln_query(self, renderer, start, _end, state):
@@ -611,7 +637,7 @@ class EditorWindow(Gtk.Window):
     def _on_theme_toggled(self, radio, key):
         if radio.get_active():
             self.config["theme"] = key
-            save_config(self.config)
+            save_setting(self.config, "theme")
             self._apply_theme()
             GLib.idle_add(self._sync_preview_colors)
 
@@ -630,6 +656,9 @@ class EditorWindow(Gtk.Window):
         if not item.get_active():
             return
         self._apply_view_mode(name)
+        if self.config.get("view_mode") != name:
+            self.config["view_mode"] = name
+            save_setting(self.config, "view_mode")  # new windows open in this layout
 
     def _set_mode(self, name):
         # Activating the radio item keeps the View menu and the status bar in step.
