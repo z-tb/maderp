@@ -1,0 +1,979 @@
+#!/usr/bin/env python3
+"""maderp: Markdown editor and previewer (GTK3).
+
+File:  New, Open, Save, Save As, Quit
+View:  Markdown (edit mode), Preview (rendered), Font, Line Numbers, Theme
+
+Dependencies (Debian/Ubuntu/Mint):
+    sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 \\
+                     python3-markdown-it gir1.2-gtksource-4
+
+gir1.2-gtksource-4 is optional: without it the editor is a plain text view
+(no Markdown highlighting, no line numbers).
+"""
+
+import json
+import os
+import re
+import sys
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+try:
+    gi.require_version("GtkSource", "4")
+    from gi.repository import GtkSource  # noqa: E402
+except (ValueError, ImportError):
+    GtkSource = None
+
+# Color scheme candidates, first one installed wins.
+DARK_SCHEMES = ("Adwaita-dark", "oblivion", "solarized-dark", "cobalt", "classic")
+LIGHT_SCHEMES = ("Adwaita", "classic", "tango", "kate")
+
+WebKit2 = None
+for _ver in ("4.1", "4.0"):
+    try:
+        gi.require_version("WebKit2", _ver)
+        from gi.repository import WebKit2  # noqa: E402,F811
+
+        break
+    except (ValueError, ImportError):
+        WebKit2 = None
+
+try:
+    from markdown_it import MarkdownIt
+
+    _md = MarkdownIt("commonmark").enable("table").enable("strikethrough")
+
+    def md_to_html(text):
+        return _md.render(text)
+
+except ImportError:
+    try:
+        import markdown as _markdown
+
+        def md_to_html(text):
+            return _markdown.markdown(text, extensions=["tables", "fenced_code"])
+
+    except ImportError:
+        md_to_html = None
+
+__version__ = "0.5.2"
+APP_NAME = "maderp"
+APP_DESCRIPTION = "Markdown editor and previewer"
+REPO_URL = "https://github.com/z-tb/maderp"
+_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+CONFIG_PATH = os.path.join(_CONFIG_HOME, "maderp", "config.json")
+# Settings from before the rename (read once if there is no new config yet).
+LEGACY_CONFIG_PATH = os.path.join(_CONFIG_HOME, "gtk-md-editor", "config.json")
+DEFAULT_CONFIG = {
+    "font": "Monospace 11",
+    "theme": "system",  # system | dark | light
+    "line_numbers": False,
+}
+
+PAGE_TEMPLATE = """<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+  :root { --bg: #ffffff; --fg: #222222; --link: #0a58ca; }
+  html { background: var(--bg); }
+  body { font-family: sans-serif; line-height: 1.55; max-width: 52em;
+         margin: 0 auto; padding: 1.5em 2em;
+         color: var(--fg); background: var(--bg); }
+  a { color: var(--link); }
+  h1, h2 { border-bottom: 1px solid #8884; padding-bottom: .25em; }
+  code { background: #8882; padding: .15em .35em; border-radius: 4px;
+         font-family: monospace; }
+  pre { background: #8882; padding: .9em 1em; border-radius: 6px;
+        overflow-x: auto; }
+  pre code { background: none; padding: 0; }
+  blockquote { margin-left: 0; padding-left: 1em; border-left: 4px solid #8886;
+               opacity: .85; }
+  table { border-collapse: collapse; }
+  th, td { border: 1px solid #8886; padding: .35em .7em; }
+  img { max-width: 100%; }
+  hr { border: 0; border-top: 1px solid #8886; }
+</style></head>
+<body><div id="c"></div></body></html>"""
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        path = CONFIG_PATH if os.path.exists(CONFIG_PATH) else LEGACY_CONFIG_PATH
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data.get("font"), str) and data["font"]:
+            cfg["font"] = data["font"]
+        if data.get("theme") in ("system", "dark", "light"):
+            cfg["theme"] = data["theme"]
+        if isinstance(data.get("line_numbers"), bool):
+            cfg["line_numbers"] = data["line_numbers"]
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+        with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, indent=2)
+    except OSError:
+        pass
+
+
+class PlainPreview(Gtk.ScrolledWindow):
+    """Fallback preview (no WebKit): headings, bold/italic, code, lists, quotes."""
+
+    def __init__(self):
+        super().__init__()
+        self.view = Gtk.TextView(editable=False, cursor_visible=False)
+        self.view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.view.set_left_margin(16)
+        self.view.set_right_margin(16)
+        self.view.set_top_margin(12)
+        self.add(self.view)
+        buf = self.view.get_buffer()
+        buf.create_tag("h1", weight=Pango.Weight.BOLD, scale=1.8)
+        buf.create_tag("h2", weight=Pango.Weight.BOLD, scale=1.5)
+        buf.create_tag("h3", weight=Pango.Weight.BOLD, scale=1.25)
+        buf.create_tag("bold", weight=Pango.Weight.BOLD)
+        buf.create_tag("italic", style=Pango.Style.ITALIC)
+        buf.create_tag("code", family="monospace", background="#88888833")
+        buf.create_tag("quote", style=Pango.Style.ITALIC, left_margin=24)
+
+    _inline = re.compile(r"(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*|_[^_]+_)")
+
+    def _insert_inline(self, buf, text):
+        for part in self._inline.split(text):
+            if not part:
+                continue
+            tag = None
+            if part.startswith("**") and part.endswith("**") and len(part) > 4:
+                part, tag = part[2:-2], "bold"
+            elif part.startswith("`") and part.endswith("`") and len(part) > 2:
+                part, tag = part[1:-1], "code"
+            elif part[0] in "*_" and part[-1] == part[0] and len(part) > 2:
+                part, tag = part[1:-1], "italic"
+            if tag:
+                buf.insert_with_tags_by_name(buf.get_end_iter(), part, tag)
+            else:
+                buf.insert(buf.get_end_iter(), part)
+
+    def set_colors(self, bg, fg, link):
+        pass  # a GtkTextView already follows the GTK theme
+
+    def render(self, text, base_dir=None):
+        buf = self.view.get_buffer()
+        buf.set_text("")
+        in_code = False
+        for line in text.split("\n"):
+            if line.strip().startswith("```"):
+                in_code = not in_code
+                continue
+            if in_code:
+                buf.insert_with_tags_by_name(buf.get_end_iter(), line + "\n", "code")
+                continue
+            m = re.match(r"^(#{1,6})\s+(.*)$", line)
+            if m:
+                tag = "h%d" % min(len(m.group(1)), 3)
+                buf.insert_with_tags_by_name(buf.get_end_iter(), m.group(2) + "\n", tag)
+                continue
+            if line.startswith(">"):
+                buf.insert_with_tags_by_name(
+                    buf.get_end_iter(), line.lstrip("> ") + "\n", "quote"
+                )
+                continue
+            line = re.sub(r"^(\s*)[-*+]\s+", r"\1\u2022 ", line)
+            self._insert_inline(buf, line)
+            buf.insert(buf.get_end_iter(), "\n")
+
+
+class WebPreview(Gtk.ScrolledWindow):
+    """Rendered preview using WebKit2. Updates the DOM in place so scroll position survives."""
+
+    def __init__(self):
+        super().__init__()
+        self.web = WebKit2.WebView()
+        self.web.get_settings().set_enable_javascript(True)
+        self.add(self.web)
+        self._loaded = False
+        self._base = None
+        self._pending = ""
+        self._colors = None
+        self.web.connect("load-changed", self._on_load_changed)
+        self.web.connect("decide-policy", self._on_policy)
+
+    def _on_load_changed(self, _view, event):
+        if event == WebKit2.LoadEvent.FINISHED:
+            self._loaded = True
+            self._push(self._pending)
+
+    def _on_policy(self, _view, decision, dtype):
+        if dtype == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
+            uri = decision.get_navigation_action().get_request().get_uri()
+            if uri.startswith(("http://", "https://", "mailto:")):
+                try:
+                    Gtk.show_uri_on_window(None, uri, Gdk.CURRENT_TIME)
+                except GLib.Error:
+                    pass
+                decision.ignore()
+                return True
+        return False
+
+    def set_colors(self, bg, fg, link):
+        """Take page colors from the GTK theme so the preview matches it."""
+        self._colors = (bg, fg, link)
+        self.web.set_background_color(bg)  # avoids a white flash while loading
+        if self._loaded:
+            self._push(self._pending)
+
+    def _push(self, html):
+        js = ""
+        if self._colors:
+            bg, fg, link = self._colors
+            dark = (0.299 * bg.red + 0.587 * bg.green + 0.114 * bg.blue) < 0.5
+            js += (
+                "var s=document.documentElement.style;"
+                "s.setProperty('--bg',%s);s.setProperty('--fg',%s);"
+                "s.setProperty('--link',%s);s.colorScheme=%s;"
+                % (
+                    json.dumps(bg.to_string()),
+                    json.dumps(fg.to_string()),
+                    json.dumps(link.to_string()),
+                    json.dumps("dark" if dark else "light"),
+                )
+            )
+        js += "document.getElementById('c').innerHTML = %s;" % json.dumps(html)
+        self.web.run_javascript(js, None, None, None)
+
+    def render(self, text, base_dir=None):
+        html = md_to_html(text)
+        self._pending = html
+        base = "file://%s/" % (base_dir or os.getcwd())
+        if not self._loaded or base != self._base:
+            self._loaded = False
+            self._base = base
+            self.web.load_html(PAGE_TEMPLATE, base)
+        else:
+            self._push(html)
+
+
+class EditorWindow(Gtk.Window):
+    def __init__(self, app=None, path=None):
+        super().__init__(title=APP_NAME, application=app)
+        self.set_default_size(900, 700)
+        self.config = load_config()
+        self._orig_dark = Gtk.Settings.get_default().get_property(
+            "gtk-application-prefer-dark-theme"
+        )
+        self.filename = None
+        self.modified = False
+        self.view_mode = "markdown"  # markdown | preview | split-v | split-h
+        self._render_source = 0
+
+        self.accel = Gtk.AccelGroup()
+        self.add_accel_group(self.accel)
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(vbox)
+        vbox.pack_start(self._build_menubar(), False, False, 0)
+
+        # Edit view
+        if GtkSource is not None:
+            self.buffer = GtkSource.Buffer()
+            lang = GtkSource.LanguageManager.get_default().get_language("markdown")
+            if lang is not None:
+                self.buffer.set_language(lang)
+                self.buffer.set_highlight_syntax(True)
+            self.textview = GtkSource.View(buffer=self.buffer)
+        else:
+            self.buffer = Gtk.TextBuffer()
+            self.textview = Gtk.TextView(buffer=self.buffer)
+        self.textview.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.textview.set_left_margin(8)
+        self.textview.set_right_margin(8)
+        self.textview.set_top_margin(6)
+        self.edit_scroll = Gtk.ScrolledWindow()
+        self.edit_scroll.add(self.textview)
+
+        # Preview view
+        if WebKit2 is not None and md_to_html is not None:
+            self.preview = WebPreview()
+        else:
+            self.preview = PlainPreview()
+            if md_to_html is None and WebKit2 is not None:
+                pass  # WebKit present but no markdown lib: plain fallback still works
+
+        # Both panes live in one Gtk.Paned. Single-pane modes hide one child (GTK then gives
+        # the other all the room and no divider); split modes show both.
+        self.paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        self.paned.pack1(self.edit_scroll, True, False)
+        self.paned.pack2(self.preview, True, False)
+        vbox.pack_start(self.paned, True, True, 0)
+
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        self.status = Gtk.Label(xalign=0)
+        self.status.set_margin_start(8)
+        self.status.set_margin_end(8)
+        bar.pack_start(self.status, True, True, 0)
+
+        # Lower right: |normal  stacked  side-by-side|  plus the edit/preview switch.
+        # The memo is lit while editing, dimmed while previewing, grayed in a split view
+        # (clicking it then returns to the normal single editor). In the group, the
+        # active layout is lit and the others are dimmed.
+        controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        self.mode_btn = self._emoji_button("\U0001F4DD", self._on_mode_btn)  # memo
+        controls.pack_start(self.mode_btn, False, False, 0)
+        controls.pack_start(self._group_divider(), False, False, 6)
+        self.btn_normal = self._emoji_button("\U0001F533", lambda *_: self._on_layout_btn("normal"))
+        self.btn_split_v = self._emoji_button("\u2195\ufe0f", lambda *_: self._on_layout_btn("split-v"))
+        self.btn_split_h = self._emoji_button("\u2194\ufe0f", lambda *_: self._on_layout_btn("split-h"))
+        for b in (self.btn_normal, self.btn_split_v, self.btn_split_h):
+            controls.pack_start(b, False, False, 0)
+        controls.pack_start(self._group_divider(), False, False, 6)
+        bar.pack_end(controls, False, False, 6)
+        vbox.pack_start(bar, False, False, 2)
+
+        self.buffer.connect("changed", self._on_changed)
+        self.buffer.connect("notify::cursor-position", lambda *_: self._update_status())
+        self.connect("delete-event", self._on_delete)
+
+        self._update_mode_button()
+        self._ln = None
+        self._ln_fg = self._ln_hi = "#888888"
+        self._setup_line_numbers()
+        self.ln_item.set_sensitive(GtkSource is not None)
+        self.buffer.connect("changed", lambda *_: self._update_gutter_size())
+
+        self._apply_font()
+        self._apply_theme()
+        self._apply_scheme()
+        self.textview.connect("style-updated", lambda *_: self._sync_preview_colors())
+        self._update_title()
+        self._update_status()
+        self.show_all()
+        self._apply_view_mode("markdown")  # show_all() revealed the preview; hide it
+        self._sync_preview_colors()
+
+        if path:
+            self._load_path(path)
+
+    # ------------------------------------------------------------------ menus
+    def _item(self, menu, label, callback, accel=None):
+        item = Gtk.MenuItem.new_with_mnemonic(label)
+        item.connect("activate", callback)
+        if accel:
+            key, mods = Gtk.accelerator_parse(accel)
+            item.add_accelerator("activate", self.accel, key, mods, Gtk.AccelFlags.VISIBLE)
+        menu.append(item)
+        return item
+
+    def _build_menubar(self):
+        bar = Gtk.MenuBar()
+
+        # File
+        file_menu = Gtk.Menu()
+        self._item(file_menu, "_New", self.on_new, "<Primary>n")
+        self._item(file_menu, "_Open...", self.on_open, "<Primary>o")
+        file_menu.append(Gtk.SeparatorMenuItem())
+        self._item(file_menu, "_Save", self.on_save, "<Primary>s")
+        self._item(file_menu, "Save _As...", self.on_save_as, "<Primary><Shift>s")
+        file_menu.append(Gtk.SeparatorMenuItem())
+        self._item(file_menu, "_Quit", self.on_quit, "<Primary>q")
+        file_root = Gtk.MenuItem.new_with_mnemonic("_File")
+        file_root.set_submenu(file_menu)
+        bar.append(file_root)
+
+        # View
+        view_menu = Gtk.Menu()
+        self.mode_edit = Gtk.RadioMenuItem.new_with_mnemonic(None, "_Markdown")
+        self.mode_preview = Gtk.RadioMenuItem.new_with_mnemonic_from_widget(
+            self.mode_edit, "_Preview"
+        )
+        self.mode_split_v = Gtk.RadioMenuItem.new_with_mnemonic_from_widget(
+            self.mode_edit, "Split _Stacked (editor above preview)"
+        )
+        self.mode_split_h = Gtk.RadioMenuItem.new_with_mnemonic_from_widget(
+            self.mode_edit, "Split Side-by-_Side (editor left of preview)"
+        )
+        self._mode_items = {
+            "markdown": self.mode_edit,
+            "preview": self.mode_preview,
+            "split-v": self.mode_split_v,
+            "split-h": self.mode_split_h,
+        }
+        for name, item in self._mode_items.items():
+            item.connect("toggled", self._on_mode_toggled, name)
+        for item, accel in (
+            (self.mode_edit, "<Primary>1"),
+            (self.mode_preview, "<Primary>2"),
+            (self.mode_split_v, "<Primary>3"),
+            (self.mode_split_h, "<Primary>4"),
+        ):
+            key, mods = Gtk.accelerator_parse(accel)
+            item.add_accelerator("activate", self.accel, key, mods, Gtk.AccelFlags.VISIBLE)
+            view_menu.append(item)
+        view_menu.append(Gtk.SeparatorMenuItem())
+
+        self._item(view_menu, "_Font...", self.on_choose_font)
+        self.ln_item = Gtk.CheckMenuItem.new_with_mnemonic("_Line Numbers")
+        self.ln_item.set_active(self.config["line_numbers"])
+        self.ln_item.connect("toggled", self._on_ln_toggled)
+        view_menu.append(self.ln_item)
+        view_menu.append(Gtk.SeparatorMenuItem())
+
+        # Theme: follow the system by default, or force dark / light.
+        theme_root = None
+        theme_radios = {}
+        for key, label in (
+            ("system", "Theme: _System"),
+            ("dark", "Theme: _Dark"),
+            ("light", "Theme: _Light"),
+        ):
+            radio = Gtk.RadioMenuItem.new_with_mnemonic_from_widget(theme_root, label)
+            if theme_root is None:
+                theme_root = radio
+            view_menu.append(radio)
+            theme_radios[key] = radio
+        theme_radios[self.config["theme"]].set_active(True)
+        for key, radio in theme_radios.items():
+            radio.connect("toggled", self._on_theme_toggled, key)
+
+        view_root = Gtk.MenuItem.new_with_mnemonic("_View")
+        view_root.set_submenu(view_menu)
+        bar.append(view_root)
+
+        # Help
+        help_menu = Gtk.Menu()
+        self._item(help_menu, "_About", self.on_about)
+        help_root = Gtk.MenuItem.new_with_mnemonic("_Help")
+        help_root.set_submenu(help_menu)
+        bar.append(help_root)
+        return bar
+
+    # ------------------------------------------------------------------ fonts
+    def _apply_font(self):
+        # CSS instead of the deprecated Gtk.Widget.override_font().
+        desc = Pango.FontDescription(self.config["font"])
+        rules = []
+        family = desc.get_family()
+        if family:
+            safe = family.split(",")[0].strip().replace("\\", "").replace('"', "")
+            rules.append('font-family: "%s";' % safe)
+        size = desc.get_size()
+        if size > 0:
+            unit = "px" if desc.get_size_is_absolute() else "pt"
+            rules.append("font-size: %s%s;" % (round(size / Pango.SCALE, 2), unit))
+        rules.append("font-weight: %d;" % int(desc.get_weight()))
+        italic = desc.get_style() in (Pango.Style.ITALIC, Pango.Style.OBLIQUE)
+        rules.append("font-style: %s;" % ("italic" if italic else "normal"))
+        css = "textview { %s }" % " ".join(rules)
+
+        ctx = self.textview.get_style_context()
+        if getattr(self, "_font_provider", None) is not None:
+            ctx.remove_provider(self._font_provider)
+        self._font_provider = Gtk.CssProvider()
+        self._font_provider.load_from_data(css.encode("utf-8"))
+        ctx.add_provider(self._font_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        GLib.idle_add(self._update_gutter_size)  # digit width depends on the font
+
+    def on_choose_font(self, *_):
+        dlg = Gtk.FontChooserDialog(title="Choose Font", transient_for=self)
+        dlg.set_font(self.config["font"])
+        if dlg.run() == Gtk.ResponseType.OK:
+            font = dlg.get_font()
+            if font:
+                self.config["font"] = font
+                save_config(self.config)
+                self._apply_font()
+        dlg.destroy()
+
+    # ------------------------------------------------------------------ line numbers
+    def _setup_line_numbers(self):
+        """Own gutter renderer so the numbers get their own quiet colors."""
+        if GtkSource is None:
+            return
+        try:
+            r = GtkSource.GutterRendererText()
+            r.set_alignment_mode(GtkSource.GutterRendererAlignmentMode.FIRST)
+            r.set_alignment(1.0, 0.5)
+            r.set_padding(8, 0)
+            r.connect("query-data", self._on_ln_query)
+            self.textview.get_gutter(Gtk.TextWindowType.LEFT).insert(r, 0)
+            r.set_visible(self.config["line_numbers"])
+            self._ln = r
+        except Exception:
+            self._ln = None  # fall back to the built-in numbers (default colors)
+        self._apply_line_numbers()
+
+    def _apply_line_numbers(self):
+        on = self.config["line_numbers"]
+        if self._ln is not None:
+            self._ln.set_visible(on)
+            self._update_gutter_size()
+        elif GtkSource is not None:
+            self.textview.set_show_line_numbers(on)
+
+    def _on_ln_toggled(self, item):
+        self.config["line_numbers"] = item.get_active()
+        save_config(self.config)
+        self._apply_line_numbers()
+
+    def _on_ln_query(self, renderer, start, _end, state):
+        n = start.get_line() + 1
+        current = bool(state & GtkSource.GutterRendererState.CURSOR)
+        color = self._ln_hi if current else self._ln_fg
+        renderer.set_markup('<span foreground="%s">%d</span>' % (color, n), -1)
+
+    def _update_gutter_size(self):
+        if self._ln is None or not self.config["line_numbers"]:
+            return
+        digits = max(3, len(str(self.buffer.get_line_count())))
+        try:
+            width, _height = self._ln.measure_markup("9" * digits)
+            self._ln.set_size(width)
+        except Exception:
+            pass
+
+    def _update_gutter_colors(self, bg, fg):
+        def mix(t):
+            return Gdk.RGBA(
+                red=bg.red + (fg.red - bg.red) * t,
+                green=bg.green + (fg.green - bg.green) * t,
+                blue=bg.blue + (fg.blue - bg.blue) * t,
+                alpha=1.0,
+            )
+
+        def hexcolor(c):
+            return "#%02x%02x%02x" % tuple(int(round(v * 255)) for v in (c.red, c.green, c.blue))
+
+        # Muted: halfway between background and text. The line the cursor is on
+        # gets a bit more weight so you can still find your place.
+        self._ln_fg = hexcolor(mix(0.5))
+        self._ln_hi = hexcolor(mix(0.78))
+        if self._ln is not None:
+            self._ln.set_background(mix(0.05))  # gutter barely different from the page
+            self._ln.queue_draw()
+
+    # ------------------------------------------------------------------ theme
+    def _gtk_is_dark(self):
+        settings = Gtk.Settings.get_default()
+        if settings.get_property("gtk-application-prefer-dark-theme"):
+            return True
+        ok, base = Gtk.TextView().get_style_context().lookup_color("theme_base_color")
+        if ok:
+            return (0.299 * base.red + 0.587 * base.green + 0.114 * base.blue) < 0.5
+        return "dark" in (settings.get_property("gtk-theme-name") or "").lower()
+
+    def _apply_scheme(self):
+        """Pick a GtkSourceView color scheme that matches the GTK theme."""
+        if GtkSource is None:
+            return
+        manager = GtkSource.StyleSchemeManager.get_default()
+        for sid in DARK_SCHEMES if self._gtk_is_dark() else LIGHT_SCHEMES:
+            scheme = manager.get_scheme(sid)
+            if scheme is not None:
+                current = self.buffer.get_style_scheme()
+                if current is None or current.get_id() != sid:
+                    self.buffer.set_style_scheme(scheme)
+                return
+
+    def _editor_colors(self):
+        """Background and text colors the editor is actually showing."""
+        if GtkSource is not None:
+            scheme = self.buffer.get_style_scheme()
+            style = scheme.get_style("text") if scheme is not None else None
+            if style is not None and style.props.background_set and style.props.foreground_set:
+                bg, fg = Gdk.RGBA(), Gdk.RGBA()
+                if bg.parse(style.props.background) and fg.parse(style.props.foreground):
+                    return bg, fg
+        ctx = self.textview.get_style_context()
+        fg = ctx.get_color(Gtk.StateFlags.NORMAL)
+        ok, bg = ctx.lookup_color("theme_base_color")
+        if not ok:
+            ok, bg = ctx.lookup_color("theme_bg_color")
+        if not ok:
+            bg = Gdk.RGBA()
+            bg.parse("#ffffff")
+        return bg, fg
+
+    # ------------------------------------------------------------------ theme (GTK dark/light)
+    def _apply_theme(self):
+        mode = self.config["theme"]
+        value = {"dark": True, "light": False}.get(mode, self._orig_dark)
+        Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", value)
+
+    def _on_theme_toggled(self, radio, key):
+        if radio.get_active():
+            self.config["theme"] = key
+            save_config(self.config)
+            self._apply_theme()
+            GLib.idle_add(self._sync_preview_colors)
+
+    def _sync_preview_colors(self):
+        self._apply_scheme()
+        bg, fg = self._editor_colors()
+        ok, link = self.textview.get_style_context().lookup_color("link_color")
+        if not ok:
+            link = fg
+        self.preview.set_colors(bg, fg, link)
+        self._update_gutter_colors(bg, fg)
+        return False
+
+    # ------------------------------------------------------------------ modes
+    def _on_mode_toggled(self, item, name):
+        if not item.get_active():
+            return
+        self._apply_view_mode(name)
+
+    def _set_mode(self, name):
+        # Activating the radio item keeps the View menu and the status bar in step.
+        self._mode_items[name].set_active(True)
+
+    def _apply_view_mode(self, name):
+        self.view_mode = name
+        editor_shown = name != "preview"
+        preview_shown = name != "markdown"
+        self.edit_scroll.set_visible(editor_shown)
+        self.preview.set_visible(preview_shown)
+        if name in ("split-v", "split-h"):
+            self.paned.set_orientation(
+                Gtk.Orientation.VERTICAL if name == "split-v" else Gtk.Orientation.HORIZONTAL
+            )
+            GLib.idle_add(self._center_split)
+        self._update_mode_button()
+        if preview_shown:
+            self._render_now()
+        if editor_shown:
+            self.textview.grab_focus()
+
+    def _center_split(self):
+        if self.view_mode in ("split-v", "split-h"):
+            vertical = self.view_mode == "split-v"
+            size = self.paned.get_allocated_height() if vertical else self.paned.get_allocated_width()
+            if size > 1:
+                self.paned.set_position(size // 2)
+        return False
+
+    def _on_mode_btn(self, *_):
+        # Memo: switches editor <-> preview, or leaves a split view for the plain editor.
+        if self.view_mode in ("split-v", "split-h") or self.view_mode == "preview":
+            self._set_mode("markdown")
+        else:
+            self._set_mode("preview")
+
+    def _on_layout_btn(self, layout):
+        if layout == "normal":
+            if self.view_mode in ("split-v", "split-h"):
+                self._set_mode("markdown")
+        else:
+            self._set_mode(layout)
+
+    def _emoji_button(self, glyph, callback):
+        btn = Gtk.Button()
+        btn.set_relief(Gtk.ReliefStyle.NONE)
+        btn.set_can_focus(False)  # don't pull focus out of the editor
+        label = Gtk.Label()
+        label.set_markup('<span size="large">%s</span>' % glyph)
+        btn.add(label)
+        btn.connect("clicked", callback)
+        return btn
+
+    def _group_divider(self):
+        sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
+        sep.set_margin_top(4)
+        sep.set_margin_bottom(4)
+        return sep
+
+    def _update_mode_button(self):
+        mode = self.view_mode
+        split = mode in ("split-v", "split-h")
+        lit, dim = 1.0, 0.35
+        self.mode_btn.set_opacity(lit if mode == "markdown" else dim)
+        self.btn_normal.set_opacity(lit if not split else dim)
+        self.btn_split_v.set_opacity(lit if mode == "split-v" else dim)
+        self.btn_split_h.set_opacity(lit if mode == "split-h" else dim)
+        self.mode_btn.set_tooltip_text(
+            {
+                "markdown": "Editing Markdown. Click for preview (Ctrl+2)",
+                "preview": "Preview. Click to edit (Ctrl+1)",
+            }.get(mode, "Leave split view and edit (Ctrl+1)")
+        )
+        self.btn_normal.set_tooltip_text("Single pane (Ctrl+1 / Ctrl+2)")
+        self.btn_split_v.set_tooltip_text("Split: editor above, preview below (Ctrl+3)")
+        self.btn_split_h.set_tooltip_text("Split: editor left, preview right (Ctrl+4)")
+
+    def _previewing(self):
+        """True whenever the preview pane is on screen (preview or either split)."""
+        return self.view_mode != "markdown"
+
+    def _render_now(self):
+        self._render_source = 0
+        base_dir = os.path.dirname(os.path.abspath(self.filename)) if self.filename else None
+        start, end = self.buffer.get_bounds()
+        self.preview.render(self.buffer.get_text(start, end, True), base_dir)
+        return False
+
+    # ------------------------------------------------------------------ events
+    def _on_changed(self, _buf):
+        self.modified = True
+        self._update_title()
+        self._update_status()
+        # Live update: debounce re-render while the preview is showing.
+        if self._previewing():
+            if self._render_source:
+                GLib.source_remove(self._render_source)
+            self._render_source = GLib.timeout_add(120, self._render_now)
+
+    def _update_title(self):
+        name = os.path.basename(self.filename) if self.filename else "Untitled"
+        self.set_title("%s%s - %s" % ("*" if self.modified else "", name, APP_NAME))
+
+    def _update_status(self):
+        it = self.buffer.get_iter_at_mark(self.buffer.get_insert())
+        self.status.set_text(
+            "Ln %d, Col %d   |   %d chars"
+            % (it.get_line() + 1, it.get_line_offset() + 1, self.buffer.get_char_count())
+        )
+
+    def _on_delete(self, *_):
+        return not self._confirm_discard()
+
+    # ------------------------------------------------------------------ file ops
+    def _confirm_discard(self):
+        """Return True if it is OK to proceed (saved, discarded, or nothing to lose)."""
+        if not self.modified:
+            return True
+        dlg = Gtk.MessageDialog(
+            transient_for=self,
+            modal=True,
+            message_type=Gtk.MessageType.QUESTION,
+            text="Save changes to this document?",
+        )
+        dlg.format_secondary_text("Your changes will be lost if you don't save them.")
+        dlg.add_button("Discard", Gtk.ResponseType.REJECT)
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button("Save", Gtk.ResponseType.ACCEPT)
+        dlg.set_default_response(Gtk.ResponseType.ACCEPT)
+        resp = dlg.run()
+        dlg.destroy()
+        if resp == Gtk.ResponseType.ACCEPT:
+            return self.on_save()
+        return resp == Gtk.ResponseType.REJECT
+
+    def _md_filters(self, dialog):
+        f = Gtk.FileFilter()
+        f.set_name("Markdown (*.md, *.markdown)")
+        f.add_pattern("*.md")
+        f.add_pattern("*.markdown")
+        dialog.add_filter(f)
+        a = Gtk.FileFilter()
+        a.set_name("All files")
+        a.add_pattern("*")
+        dialog.add_filter(a)
+
+    def _replace_text(self, text):
+        """Swap the whole document without it landing on the undo stack or marking it modified."""
+        self.buffer.handler_block_by_func(self._on_changed)
+        if GtkSource is not None:
+            self.buffer.begin_not_undoable_action()
+        self.buffer.set_text(text)
+        if GtkSource is not None:
+            self.buffer.end_not_undoable_action()
+        self.buffer.handler_unblock_by_func(self._on_changed)
+
+    def _load_path(self, path):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            self._error("Could not open file", str(exc))
+            return
+        self._replace_text(text)
+        self.buffer.place_cursor(self.buffer.get_start_iter())
+        self.filename = path
+        self.modified = False
+        self._update_title()
+        self._update_status()
+        if self._previewing():
+            self._render_now()
+
+    def _error(self, title, detail):
+        dlg = Gtk.MessageDialog(
+            transient_for=self,
+            modal=True,
+            message_type=Gtk.MessageType.ERROR,
+            buttons=Gtk.ButtonsType.OK,
+            text=title,
+        )
+        dlg.format_secondary_text(detail)
+        dlg.run()
+        dlg.destroy()
+
+    def on_new(self, *_):
+        if not self._confirm_discard():
+            return
+        self._replace_text("")
+        self.filename = None
+        self.modified = False
+        self._update_title()
+        self._update_status()
+        if self._previewing():
+            self._render_now()
+
+    @property
+    def real_path(self):
+        """Resolved path of the open file (None for an unsaved document)."""
+        return os.path.realpath(self.filename) if self.filename else None
+
+    def is_pristine(self):
+        """An untouched, empty, unnamed window that can be reused for a file."""
+        return self.filename is None and not self.modified and self.buffer.get_char_count() == 0
+
+    def on_open(self, *_):
+        dlg = Gtk.FileChooserDialog(
+            title="Open", transient_for=self, action=Gtk.FileChooserAction.OPEN
+        )
+        dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Open", Gtk.ResponseType.OK)
+        self._md_filters(dlg)
+        chosen = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if not chosen:
+            return
+        # Already open (here or in another window)? Switch to it instead of loading again.
+        app = self.get_application()
+        other = app.find_window(chosen) if app else None
+        if other is not None:
+            other.present()
+            return
+        if self._confirm_discard():
+            self._load_path(chosen)
+
+    def on_save(self, *_):
+        if not self.filename:
+            return self.on_save_as()
+        return self._write(self.filename)
+
+    def on_save_as(self, *_):
+        dlg = Gtk.FileChooserDialog(
+            title="Save As", transient_for=self, action=Gtk.FileChooserAction.SAVE
+        )
+        dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save", Gtk.ResponseType.OK)
+        dlg.set_do_overwrite_confirmation(True)
+        self._md_filters(dlg)
+        dlg.set_current_name(
+            os.path.basename(self.filename) if self.filename else "untitled.md"
+        )
+        ok = False
+        if dlg.run() == Gtk.ResponseType.OK:
+            ok = self._write(dlg.get_filename())
+        dlg.destroy()
+        return ok
+
+    def _write(self, path):
+        start, end = self.buffer.get_bounds()
+        text = self.buffer.get_text(start, end, True)
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+        except OSError as exc:
+            self._error("Could not save file", str(exc))
+            return False
+        self.filename = path
+        self.modified = False
+        self._update_title()
+        return True
+
+    def on_about(self, *_):
+        dlg = Gtk.AboutDialog(transient_for=self, modal=True)
+        dlg.set_program_name(APP_NAME)
+        dlg.set_version(__version__)
+        dlg.set_comments(APP_DESCRIPTION)
+        dlg.set_website(REPO_URL)
+        dlg.set_website_label(REPO_URL)
+        if Gtk.IconTheme.get_default().has_icon("maderp"):
+            dlg.set_logo_icon_name("maderp")
+        else:  # running from source, not installed
+            local = os.path.join(os.path.dirname(os.path.realpath(__file__)), "maderp.svg")
+            try:
+                from gi.repository import GdkPixbuf
+
+                dlg.set_logo(GdkPixbuf.Pixbuf.new_from_file_at_size(local, 96, 96))
+            except Exception:
+                dlg.set_logo_icon_name("text-x-generic")
+        dlg.run()
+        dlg.destroy()
+
+    def on_quit(self, *_):
+        # Close every window; each one asks about unsaved changes and can cancel the quit.
+        app = self.get_application()
+        windows = app.windows() if app else [self]
+        for win in windows:
+            win.present()
+            win.close()
+            if win.get_realized() and win.get_visible():
+                break  # the user cancelled: stop here
+
+
+class MdViewApp(Gtk.Application):
+    """One process, one window per file. Opening a file that is already open
+    (for example a second click in Nemo) raises its window instead of opening another."""
+
+    def __init__(self):
+        super().__init__(
+            application_id="io.github.z_tb.maderp",
+            flags=Gio.ApplicationFlags.HANDLES_OPEN,
+        )
+
+    def windows(self):
+        return [w for w in self.get_windows() if isinstance(w, EditorWindow)]
+
+    def find_window(self, path):
+        target = os.path.realpath(path)
+        for win in self.windows():
+            if win.real_path == target:
+                return win
+        return None
+
+    def do_activate(self):
+        wins = self.windows()
+        if wins:
+            wins[0].present()
+        else:
+            EditorWindow(self)
+
+    def do_open(self, files, _n_files, _hint):
+        for gfile in files:
+            path = gfile.get_path()
+            if not path:
+                continue
+            win = self.find_window(path)
+            if win is None:
+                blank = next((w for w in self.windows() if w.is_pristine()), None)
+                if blank is not None:
+                    blank._load_path(path)
+                    win = blank
+                else:
+                    win = EditorWindow(self, path)
+            win.present()
+
+
+def main():
+    # Must match the launcher's StartupWMClass so the panel groups the window correctly.
+    GLib.set_prgname("maderp")
+    GLib.set_application_name(APP_NAME)
+    Gtk.Window.set_default_icon_name("maderp")
+    local_icon = os.path.join(os.path.dirname(os.path.realpath(__file__)), "maderp.svg")
+    if not Gtk.IconTheme.get_default().has_icon("maderp") and os.path.exists(local_icon):
+        Gtk.Window.set_default_icon_from_file(local_icon)  # running from source, not installed
+
+    sys.exit(MdViewApp().run(sys.argv))
+
+
+if __name__ == "__main__":
+    main()

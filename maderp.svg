@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3f4f73"/>
+      <stop offset="1" stop-color="#1c2434"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#bg)"/>
+  <rect x="12.5" y="12.5" width="231" height="231" rx="51.5" fill="none" stroke="#ffffff" stroke-opacity="0.12"/>
+  <!-- stylised M -->
+  <polyline points="46,178 46,80 96,138 146,80 146,178"
+            fill="none" stroke="#f4f6fb" stroke-width="22"
+            stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- down arrow -->
+  <line x1="198" y1="84" x2="198" y2="170" stroke="#7dd3fc" stroke-width="22" stroke-linecap="round"/>
+  <polyline points="172,146 198,176 224,146"
+            fill="none" stroke="#7dd3fc" stroke-width="22"
+            stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

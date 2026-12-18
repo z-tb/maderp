@@ -1,0 +1,88 @@
+# maderp
+
+maderp is a small Markdown editor and previewer for Linux. It's written in Python with GTK3, and it's meant to feel like the text editors that already come with your desktop, so there's nothing to learn before you can use it.
+
+Repo: https://github.com/z-tb/maderp
+
+## What it does
+
+Views a Markdown file in a normal text editor view with syntax colored headings, links and code. Switch to the preview and you see it rendered. The preview updates as you type, so you never have to hit a refresh button.
+
+Day to day, that means:
+
+- Open, save and save as, like any editor. 
+- Edit, preview, or split the window in two (edit and preview). Horizonatl or vertical modes.
+- Select the font for the editor view.
+- Optional line numbers, if toggled.
+- Follows your GTK theme, so a dark desktop gets a dark editor and a dark preview. If you want to force dark or flashbang, there's a View menu option.
+- One window per file. If you click a file twice in a file manager (Nemo?), it focuses the window that's already open instead of opening a second one.
+
+## Getting it running
+
+On Debian, Ubuntu, you need these packages:
+
+```
+sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 \
+                 python3-markdown-it gir1.2-gtksource-4
+```
+
+You can skip some of them and it will still start. Without WebKit you get a simpler preview with no tables or images. Without GtkSourceView you get a plain editor with no syntax colors or line numbers. Without a Markdown library the preview falls back to a simpler view.
+
+Then, from the folder where you unzipped it:
+
+```
+sudo ./install.sh
+```
+
+That puts the `maderp` command in `/usr/local/bin`, adds an entry to your desktop menu with an icon, and registers it for `.md` files so it shows up under "Open with" in your file manager. If the menu entry doesn't appear right away, log out and back in.
+
+To remove it:
+
+```
+sudo ./install.sh -u
+```
+
+That takes out everything the installer added. It also cleans up leftovers from the older name (started out as 'mdview' which seemed lifeless and generic). Settings in your home directory (for maderp) are left alone.
+
+If you'd rather not install anything, you can run it straight from the folder:
+
+```
+python3 maderp.py notes.md
+```
+
+## Using it
+
+Run `maderp` or `maderp some-file.md`, or just click a Markdown file if you've set maderp as the default for `.md` files.
+
+The row of icons in the lower right corner of the window controls the layout. The memo icon switches between editing and previewing, and it's lit while you're editing. The three icons next to it pick the layout: single pane, editor above preview, or editor beside preview. The active one is lit and the others are dimmed. Clicking the memo while in a split view takes you back to the plain editor.
+
+Keyboard shortcuts:
+
+| Keys | What it does |
+|---|---|
+| Ctrl+N | New document |
+| Ctrl+O | Open a file |
+| Ctrl+S | Save |
+| Ctrl+Shift+S | Save as |
+| Ctrl+Q | Quit |
+| Ctrl+1 | Markdown editor |
+| Ctrl+2 | Preview |
+| Ctrl+3 | Split, editor above preview |
+| Ctrl+4 | Split, editor beside preview |
+
+The View menu has the font chooser, the line numbers toggle and the theme setting. Help > About shows the version.
+
+Your choices are saved in `~/.config/maderp/config.json`, so they're there the next time you open it.
+
+## Rough edges
+
+A few things you might trip over:
+
+- Code inside fenced blocks shows up as a code block in the preview, but it isn't colored by language. Inside the editor, the fence markers are highlighted, but the code between them is not.
+- The Dark and Light theme options work by asking GTK for its dark variant. Some themes, (Cinnamon/Mint-Y for one), keep their dark version as a separate theme, so the option does nothing there. If that's you, pick a dark theme in your system settings, or start it with `GTK_THEME=Mint-Y-Dark-Aqua maderp` on Cinnamon Desktop.
+- Some window managers refuse to raise a window that was asked to come forward by another program. If re-opening an open file doesn't pop its window up, you might see the taskbar button flash instead.
+- It's GTK3 only. There's no GTK4 version.
+
+## Version history
+
+See [CHANGELOG.md](CHANGELOG.md). Releases are numbered with semantic versioning.
