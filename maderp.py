@@ -62,7 +62,7 @@ except ImportError:
     except ImportError:
         md_to_html = None
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 APP_NAME = "maderp"
 APP_DESCRIPTION = "Markdown editor and previewer"
 REPO_URL = "https://github.com/z-tb/maderp"
@@ -76,6 +76,7 @@ DEFAULT_CONFIG = {
     "theme": "system",  # system | dark | light
     "line_numbers": False,
     "sync_scroll": True,  # split views: scroll both panes together
+    "window": {},  # last size and position: width, height, x, y, maximized
     "view_mode": "markdown",  # markdown | preview | split-v | split-h
 }
 
@@ -135,6 +136,16 @@ def load_config():
             cfg["line_numbers"] = data["line_numbers"]
         if isinstance(data.get("sync_scroll"), bool):
             cfg["sync_scroll"] = data["sync_scroll"]
+        win = data.get("window")
+        if isinstance(win, dict):
+            clean = {}
+            for key in ("width", "height", "x", "y"):
+                v = win.get(key)
+                if isinstance(v, int) and not isinstance(v, bool):
+                    clean[key] = v
+            if isinstance(win.get("maximized"), bool):
+                clean["maximized"] = win["maximized"]
+            cfg["window"] = clean
         if data.get("view_mode") in VIEW_MODES:
             cfg["view_mode"] = data["view_mode"]
     except (OSError, ValueError):
@@ -177,6 +188,54 @@ def adj_fraction(adj):
 def adj_set_fraction(adj, frac):
     span = max(adj.get_upper() - adj.get_page_size(), 0)
     adj.set_value(min(max(frac, 0.0), 1.0) * span)
+
+
+def theme_exists(name):
+    """Is there an installed GTK3 theme with this name?"""
+    data_home = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    dirs = [os.path.join(data_home, "themes"), os.path.expanduser("~/.themes")]
+    for d in (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":"):
+        if d:
+            dirs.append(os.path.join(d, "themes"))
+    return any(os.path.isdir(os.path.join(d, name, "gtk-3.0")) for d in dirs)
+
+
+def theme_variant(name, want_dark, exists=theme_exists):
+    """The light or dark sibling of a GTK theme, or None if it isn't installed.
+
+    Many themes ship dark as a separate theme (Mint-Y-Aqua and Mint-Y-Dark-Aqua,
+    Adwaita and Adwaita-dark), and for those GTK's dark-theme hint does nothing."""
+    is_dark = re.search(r"(?i)(^|[-_ ])dark($|[-_ ])", name) is not None
+    if want_dark == is_dark:
+        return name
+    if is_dark:
+        candidates = [re.sub(r"(?i)[-_ ]dark(?=$|[-_ ])", "", name, count=1)]
+    else:
+        candidates = [
+            re.sub(r"^(Mint-[A-Za-z])(?=$|-)", r"\1-Dark", name, count=1),  # Mint-Y-Aqua
+            name + "-dark",
+            name + "-Dark",
+        ]
+    for candidate in candidates:
+        if candidate != name and exists(candidate):
+            return candidate
+    return None
+
+
+_SYSTEM_THEME = None
+
+
+def system_theme():
+    """(theme name, dark hint) the desktop had when we started. Taken once, because
+    changing the theme in one window changes it for the whole app."""
+    global _SYSTEM_THEME
+    if _SYSTEM_THEME is None:
+        settings = Gtk.Settings.get_default()
+        _SYSTEM_THEME = (
+            settings.get_property("gtk-theme-name"),
+            settings.get_property("gtk-application-prefer-dark-theme"),
+        )
+    return _SYSTEM_THEME
 
 
 class PlainPreview(Gtk.ScrolledWindow):
@@ -351,11 +410,12 @@ class WebPreview(Gtk.ScrolledWindow):
 class EditorWindow(Gtk.Window):
     def __init__(self, app=None, path=None):
         super().__init__(title=APP_NAME, application=app)
-        self.set_default_size(900, 700)
         self.config = load_config()
-        self._orig_dark = Gtk.Settings.get_default().get_property(
-            "gtk-application-prefer-dark-theme"
-        )
+        self._maximized = False
+        self._geom_source = 0
+        self._cascade = 0  # offset so extra windows don't sit exactly on top of each other
+        self._restore_geometry(app)
+        system_theme()  # remember what the desktop uses before we change anything
         self.filename = None
         self.modified = False
         self.view_mode = "markdown"  # markdown | preview | split-v | split-h
@@ -431,6 +491,8 @@ class EditorWindow(Gtk.Window):
         self.buffer.connect("changed", self._on_changed)
         self.buffer.connect("notify::cursor-position", lambda *_: self._update_status())
         self.connect("delete-event", self._on_delete)
+        self.connect("configure-event", self._on_configure)
+        self.connect("window-state-event", self._on_window_state)
 
         self._update_mode_button()
         self._ln = None
@@ -702,9 +764,18 @@ class EditorWindow(Gtk.Window):
 
     # ------------------------------------------------------------------ theme (GTK dark/light)
     def _apply_theme(self):
+        settings = Gtk.Settings.get_default()
+        system_name, system_dark = system_theme()
         mode = self.config["theme"]
-        value = {"dark": True, "light": False}.get(mode, self._orig_dark)
-        Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", value)
+        if mode == "system":
+            name, dark = system_name, system_dark
+        else:
+            dark = mode == "dark"
+            # Swap to the theme's light or dark sibling. If it has none, only the hint is left.
+            name = (theme_variant(system_name, dark) if system_name else None) or system_name
+        if name and settings.get_property("gtk-theme-name") != name:
+            settings.set_property("gtk-theme-name", name)
+        settings.set_property("gtk-application-prefer-dark-theme", dark)
 
     def _on_theme_toggled(self, radio, key):
         if radio.get_active():
@@ -880,7 +951,67 @@ class EditorWindow(Gtk.Window):
         )
 
     def _on_delete(self, *_):
-        return not self._confirm_discard()
+        closing = self._confirm_discard()
+        if closing and self._geom_source:
+            GLib.source_remove(self._geom_source)
+            self._save_geometry()  # don't lose a move or resize made in the last half second
+        return not closing
+
+    # ------------------------------------------------------------------ window geometry
+    def _on_screen(self, x, y):
+        """Is (x, y) on a connected monitor? Guards against a saved spot on an unplugged screen."""
+        try:
+            display = Gdk.Display.get_default()
+            for i in range(display.get_n_monitors()):
+                g = display.get_monitor(i).get_geometry()
+                if g.x <= x < g.x + g.width and g.y <= y < g.y + g.height:
+                    return True
+            return False
+        except Exception:
+            return True
+
+    def _restore_geometry(self, app):
+        win = self.config.get("window") or {}
+        width = min(max(win.get("width", 900), 300), 10000)
+        height = min(max(win.get("height", 700), 200), 10000)
+        self.set_default_size(width, height)
+        others = len(app.windows()) - 1 if app is not None and hasattr(app, "windows") else 0
+        self._cascade = 30 * min(max(others, 0), 10)
+        if "x" in win and "y" in win:
+            x, y = win["x"] + self._cascade, win["y"] + self._cascade
+            if self._on_screen(x + 60, y + 30):  # the titlebar has to be reachable
+                self.move(x, y)
+        if win.get("maximized"):
+            self.maximize()
+
+    def _on_configure(self, *_):
+        if not self._maximized:
+            self._schedule_geometry_save()
+        return False
+
+    def _on_window_state(self, _widget, event):
+        self._maximized = bool(event.new_window_state & Gdk.WindowState.MAXIMIZED)
+        self._schedule_geometry_save()
+        return False
+
+    def _schedule_geometry_save(self):
+        # Resizing or dragging fires this many times a second, so wait until it settles.
+        if self._geom_source:
+            GLib.source_remove(self._geom_source)
+        self._geom_source = GLib.timeout_add(500, self._save_geometry)
+
+    def _save_geometry(self):
+        self._geom_source = 0
+        win = dict(self.config.get("window") or {})
+        if not self._maximized:  # while maximized, keep the last normal size to come back to
+            width, height = self.get_size()
+            x, y = self.get_position()
+            win.update(width=width, height=height, x=x - self._cascade, y=y - self._cascade)
+        win["maximized"] = self._maximized
+        if win != self.config.get("window"):
+            self.config["window"] = win
+            save_setting(self.config, "window")
+        return False
 
     # ------------------------------------------------------------------ file ops
     def _confirm_discard(self):

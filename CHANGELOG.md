@@ -2,6 +2,16 @@
 
 Versions follow semantic versioning. Each release is a zip named maderp-X.Y.Z.zip.
 
+## 0.11.0
+
+- The window size, position and maximized state are remembered and restored.
+  A saved position on a monitor that is no longer connected is ignored, and
+  extra windows open slightly offset so they don't hide each other.
+- Fixed: View > Theme > Light and Dark did nothing on themes that keep their dark
+  version as a separate theme (Mint-Y and many others). They now switch to the
+  matching theme, for example Mint-Y-Dark-Aqua to Mint-Y-Aqua, and fall back to
+  GTK's dark hint only when there is no matching theme installed.
+
 ## 0.10.0
 
 - Synced scrolling in split views is now a toggle: View > Sync Scrolling in
