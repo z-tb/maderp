@@ -2,6 +2,40 @@
 
 Versions follow semantic versioning. Each release is a zip named maderp-X.Y.Z.zip.
 
+## 0.10.0
+
+- Synced scrolling in split views is now a toggle: View > Sync Scrolling in
+  Split View. It is on by default and the choice is remembered.
+
+## 0.9.0
+
+- In a split view, scrolling the editor scrolls the preview and the other way
+  around. The panes follow each other by how far down the document they are,
+  so they line up roughly rather than line for line.
+
+## 0.8.0
+
+- `maderp --version` (or `-V`) prints the version and exits. It works without a
+  display, for example over SSH.
+
+## 0.7.1
+
+- README covers installing from the .deb and the Makefile targets.
+
+## 0.7.0
+
+- `make deb` builds `maderp-VERSION.deb`, a Debian package that installs under
+  /usr. `make clean` removes build output.
+- The desktop launcher now comes from one template (`maderp.desktop.in`) shared
+  by install.sh and the .deb.
+- Added a .gitignore for build output.
+
+## 0.6.2
+
+- Added a Makefile. `make` lists the targets. `make push` pushes to the repo,
+  and `make tag` tags the version in maderp.py as vX.Y.Z and pushes the tag.
+  The repo is a variable at the top of the file.
+
 ## 0.6.1
 
 - README rewritten in the author's own words. It still covers the remembered

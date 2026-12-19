@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sys
+import time
 
 import gi
 
@@ -61,7 +62,7 @@ except ImportError:
     except ImportError:
         md_to_html = None
 
-__version__ = "0.6.1"
+__version__ = "0.10.0"
 APP_NAME = "maderp"
 APP_DESCRIPTION = "Markdown editor and previewer"
 REPO_URL = "https://github.com/z-tb/maderp"
@@ -74,6 +75,7 @@ DEFAULT_CONFIG = {
     "font": "Monospace 11",
     "theme": "system",  # system | dark | light
     "line_numbers": False,
+    "sync_scroll": True,  # split views: scroll both panes together
     "view_mode": "markdown",  # markdown | preview | split-v | split-h
 }
 
@@ -99,7 +101,24 @@ PAGE_TEMPLATE = """<!doctype html>
   img { max-width: 100%; }
   hr { border: 0; border-top: 1px solid #8886; }
 </style></head>
-<body><div id="c"></div></body></html>"""
+<body><div id="c"></div>
+<script>
+// Tell the app how far the page is scrolled (0 to 1) so the editor can follow.
+(function () {
+  var pending = false;
+  window.addEventListener('scroll', function () {
+    if (pending) return;
+    pending = true;
+    window.requestAnimationFrame(function () {
+      pending = false;
+      var max = document.documentElement.scrollHeight - window.innerHeight;
+      var f = max > 0 ? window.scrollY / max : 0;
+      try { window.webkit.messageHandlers.scroll.postMessage(f); } catch (e) {}
+    });
+  });
+})();
+</script>
+</body></html>"""
 
 
 def load_config():
@@ -114,6 +133,8 @@ def load_config():
             cfg["theme"] = data["theme"]
         if isinstance(data.get("line_numbers"), bool):
             cfg["line_numbers"] = data["line_numbers"]
+        if isinstance(data.get("sync_scroll"), bool):
+            cfg["sync_scroll"] = data["sync_scroll"]
         if data.get("view_mode") in VIEW_MODES:
             cfg["view_mode"] = data["view_mode"]
     except (OSError, ValueError):
@@ -147,6 +168,17 @@ def save_setting(cfg, key):
     save_config(data)
 
 
+def adj_fraction(adj):
+    """How far a scrolled window is scrolled, from 0 (top) to 1 (bottom)."""
+    span = adj.get_upper() - adj.get_page_size()
+    return adj.get_value() / span if span > 1 else 0.0
+
+
+def adj_set_fraction(adj, frac):
+    span = max(adj.get_upper() - adj.get_page_size(), 0)
+    adj.set_value(min(max(frac, 0.0), 1.0) * span)
+
+
 class PlainPreview(Gtk.ScrolledWindow):
     """Fallback preview (no WebKit): headings, bold/italic, code, lists, quotes."""
 
@@ -158,6 +190,10 @@ class PlainPreview(Gtk.ScrolledWindow):
         self.view.set_right_margin(16)
         self.view.set_top_margin(12)
         self.add(self.view)
+        self.scroll_cb = None  # called with the scroll fraction when the user scrolls
+        self.get_vadjustment().connect(
+            "value-changed", lambda adj: self.scroll_cb and self.scroll_cb(adj_fraction(adj))
+        )
         buf = self.view.get_buffer()
         buf.create_tag("h1", weight=Pango.Weight.BOLD, scale=1.8)
         buf.create_tag("h2", weight=Pango.Weight.BOLD, scale=1.5)
@@ -187,6 +223,9 @@ class PlainPreview(Gtk.ScrolledWindow):
 
     def set_colors(self, bg, fg, link):
         pass  # a GtkTextView already follows the GTK theme
+
+    def set_scroll_fraction(self, frac):
+        adj_set_fraction(self.get_vadjustment(), frac)
 
     def render(self, text, base_dir=None):
         buf = self.view.get_buffer()
@@ -219,7 +258,14 @@ class WebPreview(Gtk.ScrolledWindow):
 
     def __init__(self):
         super().__init__()
-        self.web = WebKit2.WebView()
+        self.scroll_cb = None  # called with the scroll fraction when the user scrolls
+        try:
+            manager = WebKit2.UserContentManager()
+            manager.register_script_message_handler("scroll")
+            manager.connect("script-message-received::scroll", self._on_scroll_message)
+            self.web = WebKit2.WebView.new_with_user_content_manager(manager)
+        except Exception:
+            self.web = WebKit2.WebView()  # no scroll reports from the page; editor still drives it
         self.web.get_settings().set_enable_javascript(True)
         self.add(self.web)
         self._loaded = False
@@ -228,6 +274,24 @@ class WebPreview(Gtk.ScrolledWindow):
         self._colors = None
         self.web.connect("load-changed", self._on_load_changed)
         self.web.connect("decide-policy", self._on_policy)
+
+    def _on_scroll_message(self, _manager, message):
+        # WebKit 4.1 hands over the value itself, 4.0 wraps it in a JavascriptResult.
+        value = message.get_js_value() if hasattr(message, "get_js_value") else message
+        try:
+            frac = float(value.to_double())
+        except Exception:
+            return
+        if self.scroll_cb:
+            self.scroll_cb(frac)
+
+    def set_scroll_fraction(self, frac):
+        if self._loaded:
+            self.web.run_javascript(
+                "var m=document.documentElement.scrollHeight-window.innerHeight;"
+                "window.scrollTo(0,%r*Math.max(m,0));" % min(max(float(frac), 0.0), 1.0),
+                None, None, None,
+            )
 
     def _on_load_changed(self, _view, event):
         if event == WebKit2.LoadEvent.FINISHED:
@@ -295,6 +359,8 @@ class EditorWindow(Gtk.Window):
         self.filename = None
         self.modified = False
         self.view_mode = "markdown"  # markdown | preview | split-v | split-h
+        self._ignore_editor_until = 0.0   # scroll-sync guards, see _on_editor_scrolled
+        self._ignore_preview_until = 0.0
         self._render_source = 0
 
         self.accel = Gtk.AccelGroup()
@@ -336,6 +402,8 @@ class EditorWindow(Gtk.Window):
         self.paned.pack1(self.edit_scroll, True, False)
         self.paned.pack2(self.preview, True, False)
         vbox.pack_start(self.paned, True, True, 0)
+        self.edit_scroll.get_vadjustment().connect("value-changed", self._on_editor_scrolled)
+        self.preview.scroll_cb = self._on_preview_scrolled
 
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         self.status = Gtk.Label(xalign=0)
@@ -451,6 +519,10 @@ class EditorWindow(Gtk.Window):
         self.ln_item.set_active(self.config["line_numbers"])
         self.ln_item.connect("toggled", self._on_ln_toggled)
         view_menu.append(self.ln_item)
+        self.sync_item = Gtk.CheckMenuItem.new_with_mnemonic("Sync _Scrolling in Split View")
+        self.sync_item.set_active(self.config["sync_scroll"])
+        self.sync_item.connect("toggled", self._on_sync_toggled)
+        view_menu.append(self.sync_item)
         view_menu.append(Gtk.SeparatorMenuItem())
 
         # Theme: follow the system by default, or force dark / light.
@@ -675,11 +747,46 @@ class EditorWindow(Gtk.Window):
                 Gtk.Orientation.VERTICAL if name == "split-v" else Gtk.Orientation.HORIZONTAL
             )
             GLib.idle_add(self._center_split)
+            GLib.timeout_add(350, self._sync_from_editor)
         self._update_mode_button()
         if preview_shown:
             self._render_now()
         if editor_shown:
             self.textview.grab_focus()
+
+    # ------------------------------------------------------------------ scroll sync
+    def _splitting(self):
+        return self.view_mode in ("split-v", "split-h")
+
+    def _sync_active(self):
+        return self.config["sync_scroll"] and self._splitting()
+
+    def _on_sync_toggled(self, item):
+        self.config["sync_scroll"] = item.get_active()
+        save_setting(self.config, "sync_scroll")
+        if item.get_active():
+            self._sync_from_editor()  # line the preview up right away
+
+    def _on_editor_scrolled(self, adj):
+        # Both panes report scrolls, including the ones we cause ourselves. After pushing
+        # one pane we ignore the other for a moment so they don't chase each other.
+        if not self._sync_active() or time.monotonic() < self._ignore_editor_until:
+            return
+        self._ignore_preview_until = time.monotonic() + 0.2
+        self.preview.set_scroll_fraction(adj_fraction(adj))
+
+    def _on_preview_scrolled(self, frac):
+        if not self._sync_active() or time.monotonic() < self._ignore_preview_until:
+            return
+        self._ignore_editor_until = time.monotonic() + 0.2
+        adj_set_fraction(self.edit_scroll.get_vadjustment(), frac)
+
+    def _sync_from_editor(self):
+        """Line the preview up with the editor (after a render, or entering a split)."""
+        if self._sync_active():
+            self._ignore_preview_until = time.monotonic() + 0.2
+            self.preview.set_scroll_fraction(adj_fraction(self.edit_scroll.get_vadjustment()))
+        return False
 
     def _center_split(self):
         if self.view_mode in ("split-v", "split-h"):
@@ -746,6 +853,8 @@ class EditorWindow(Gtk.Window):
         base_dir = os.path.dirname(os.path.abspath(self.filename)) if self.filename else None
         start, end = self.buffer.get_bounds()
         self.preview.render(self.buffer.get_text(start, end, True), base_dir)
+        if self._splitting():
+            GLib.timeout_add(150, self._sync_from_editor)
         return False
 
     # ------------------------------------------------------------------ events
@@ -949,7 +1058,7 @@ class EditorWindow(Gtk.Window):
                 break  # the user cancelled: stop here
 
 
-class MdViewApp(Gtk.Application):
+class MaderpApp(Gtk.Application):
     """One process, one window per file. Opening a file that is already open
     (for example a second click in Nemo) raises its window instead of opening another."""
 
@@ -993,6 +1102,11 @@ class MdViewApp(Gtk.Application):
 
 
 def main():
+    # Answer before touching GTK, so it also works in a terminal with no display.
+    if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-V"):
+        print("%s %s" % (APP_NAME, __version__))
+        return
+
     # Must match the launcher's StartupWMClass so the panel groups the window correctly.
     GLib.set_prgname("maderp")
     GLib.set_application_name(APP_NAME)
@@ -1001,7 +1115,7 @@ def main():
     if not Gtk.IconTheme.get_default().has_icon("maderp") and os.path.exists(local_icon):
         Gtk.Window.set_default_icon_from_file(local_icon)  # running from source, not installed
 
-    sys.exit(MdViewApp().run(sys.argv))
+    sys.exit(MaderpApp().run(sys.argv))
 
 
 if __name__ == "__main__":

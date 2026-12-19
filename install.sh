@@ -120,7 +120,7 @@ if [[ $mode == uninstall ]]; then
     exit 0
 fi
 
-for f in maderp.py maderp.svg; do
+for f in maderp.py maderp.svg maderp.desktop.in; do
     [[ -f "$here/$f" ]] || { echo "Missing $here/$f" >&2; exit 1; }
 done
 
@@ -128,21 +128,8 @@ install -Dm755 "$here/maderp.py"  "$bin"
 install -Dm644 "$here/maderp.svg" "$icon"
 
 install -d "$(dirname "$desk")"
-cat > "$desk" <<DESKTOP
-[Desktop Entry]
-Type=Application
-Version=1.0
-Name=maderp
-GenericName=Markdown Editor and Previewer
-Comment=Markdown editor and previewer
-Exec=$prefix/bin/maderp %F
-Icon=maderp
-Terminal=false
-Categories=Utility;TextEditor;
-MimeType=text/markdown;text/x-markdown;
-Keywords=markdown;md;editor;preview;maderp;
-StartupWMClass=maderp
-DESKTOP
+# One template feeds both this installer and "make deb".
+sed "s|@PREFIX@|$prefix|g" "$here/maderp.desktop.in" > "$desk"
 chmod 644 "$desk"
 
 # Older names and per-user copies would show up as duplicate menu entries.
