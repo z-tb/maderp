@@ -2,6 +2,18 @@
 
 Versions follow semantic versioning. Each release is a zip named maderp-X.Y.Z.zip.
 
+## 0.11.2
+
+- README replaced with the hand-edited version. Only the .deb file name in the
+  install example was updated to match the new Makefile.
+
+## 0.11.1
+
+- Makefile: `make deb` now builds into `dist/` as `maderp_VERSION_all.deb`.
+- Makefile: new `make release` tags the version, builds the .deb and attaches
+  it to a GitHub release with `gh`.
+- Makefile: `make clean` removes both `build/` and `dist/`.
+
 ## 0.11.0
 
 - The window size, position and maximized state are remembered and restored.
