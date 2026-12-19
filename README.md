@@ -1,6 +1,8 @@
 # maderp
 
-maderp is a small Markdown editor and previewer for Linux. It's written in Python with GTK3, and it's meant to feel like the text editors that already come with your desktop, so there's nothing to learn before you can use it.
+maderp (blended acronym - markdown editor and previewer) is a small Markdown editor and previewer for Linux coded with Claude. It's written in Python with GTK3, and it's meant to be simple and small so it loads quickly. 
+
+![maderp in action](images/maderp.png)
 
 Repo: https://github.com/z-tb/maderp
 
@@ -53,7 +55,7 @@ python3 maderp.py notes.md
 
 ### Installing the .deb instead
 
-If you have a `maderp-X.Y.Z.deb` (the building section below shows how to make one), this is the easier route, because apt pulls in the packages above for you:
+If you choose to install using `maderp-X.Y.Z.deb`, apt pulls in the packages above for you:
 
 ```
 sudo apt install ./maderp-0.7.0.deb
@@ -67,7 +69,7 @@ sudo apt remove maderp
 
 ## Using it
 
-Run `maderp` or `maderp some-file.md`, or just click a Markdown file if you've set maderp as the default for `.md` files.
+Run `maderp` or `maderp some-file.md`, or just click a Markdown file if you've set maderp as the default for `.md` files in Nemo (or other file manager).
 
 The row of icons in the lower right corner of the window controls the layout. The memo icon switches between editing and previewing, and it's lit while you're editing. The three icons next to it pick the layout: single pane, editor above preview, or editor beside preview. The active one is lit and the others are dimmed. Clicking the memo while in a split view takes you back to the plain editor.
 
@@ -93,31 +95,11 @@ maderp remembers the layout you used last, along with your font, theme, line num
 
 A few things you might trip over:
 
-- Code inside fenced blocks shows up as a code block in the preview, but it isn't colored by language. Inside the editor, the fence markers are highlighted, but the code between them is not.
+- Code inside fenced blocks shows up as a code block in the preview, but it isn't syntax highlighted. Inside the editor, the fence markers are highlighted, but the code between them is not.
 - The Dark and Light theme options work by asking GTK for its dark variant. Some themes, (Cinnamon/Mint-Y for one), keep their dark version as a separate theme, so the option does nothing there. If that's you, pick a dark theme in your system settings, or start it with `GTK_THEME=Mint-Y-Dark-Aqua maderp` on Cinnamon Desktop.
 - Some window managers refuse to raise a window that was asked to come forward by another program. If re-opening an open file doesn't pop its window up, you might see the taskbar button flash instead.
 - It's GTK3 only. There's no GTK4 version.
 
-## Building and releasing
-
-There's a Makefile. Run `make` on its own and it lists what it can do:
-
-```
-make deb      # build maderp-VERSION.deb in this folder
-make push     # push your commits
-make tag      # tag the version in maderp.py as vX.Y.Z and push the tag
-make clean    # remove build output
-```
-
-`make deb` needs `dpkg-deb`, which is already there on any Debian based system. The package lists a maintainer, and the default is a placeholder, so set your own:
-
-```
-make deb MAINTAINER="Your Name <you@example.com>"
-```
-
-`make push` and `make tag` send things to the `REPO` and `BRANCH` variables at the top of the Makefile. You can override either one for a single run, like `make push BRANCH=dev`.
-
-The version number lives in one place, `__version__` near the top of `maderp.py`, and the .deb and the tag both read it from there. `make tag` stops if you have uncommitted changes or if that version is already tagged, so bump the version first.
 
 ## Version history
 

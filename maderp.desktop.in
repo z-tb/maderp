@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=maderp
+GenericName=Markdown Editor and Previewer
+Comment=Markdown editor and previewer
+Exec=@PREFIX@/bin/maderp %F
+Icon=maderp
+Terminal=false
+Categories=Utility;TextEditor;
+MimeType=text/markdown;text/x-markdown;
+Keywords=markdown;md;editor;preview;maderp;
+StartupWMClass=maderp
