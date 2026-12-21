@@ -62,7 +62,7 @@ except ImportError:
     except ImportError:
         md_to_html = None
 
-__version__ = "0.11.2"
+__version__ = "0.12.1"
 APP_NAME = "maderp"
 APP_DESCRIPTION = "Markdown editor and previewer"
 REPO_URL = "https://github.com/z-tb/maderp"
@@ -101,9 +101,65 @@ PAGE_TEMPLATE = """<!doctype html>
   th, td { border: 1px solid #8886; padding: .35em .7em; }
   img { max-width: 100%; }
   hr { border: 0; border-top: 1px solid #8886; }
+  mark.mhit { background: var(--fg); color: var(--bg); border-radius: 2px; }
+  mark.mhit.cur { outline: 2px solid var(--link); }
 </style></head>
 <body><div id="c"></div>
 <script>
+// Find in page. Wraps every match in <mark class="mhit"> (swapped page colors) and returns
+// "index|count|wrapped". step: 0 keep the current match, 1 next, -1 previous, 2 first.
+window.maderpSearch = function (q, cs, step, wrap) {
+  var root = document.getElementById('c');
+  var keep = -1;
+  Array.prototype.slice.call(root.querySelectorAll('mark.mhit')).forEach(function (m, i) {
+    if (m.classList.contains('cur')) keep = i;
+    var p = m.parentNode;
+    p.replaceChild(document.createTextNode(m.textContent), m);
+    p.normalize();
+  });
+  if (!q) return '0|0|0';
+  var re = new RegExp(q.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&'), cs ? 'g' : 'gi');
+  var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+  var nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  nodes.forEach(function (node) {
+    var text = node.nodeValue, last = 0, m, frag = null;
+    re.lastIndex = 0;
+    while ((m = re.exec(text)) !== null) {
+      if (m[0].length === 0) { re.lastIndex++; continue; }
+      frag = frag || document.createDocumentFragment();
+      frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+      var mk = document.createElement('mark');
+      mk.className = 'mhit';
+      mk.textContent = m[0];
+      frag.appendChild(mk);
+      last = m.index + m[0].length;
+    }
+    if (frag) {
+      frag.appendChild(document.createTextNode(text.slice(last)));
+      node.parentNode.replaceChild(frag, node);
+    }
+  });
+  var marks = root.querySelectorAll('mark.mhit');
+  var n = marks.length;
+  if (!n) return '0|0|0';
+  var idx, wrapped = 0;
+  if (step === 0) idx = keep >= 0 && keep < n ? keep : -1;
+  else if (step === 2) idx = 0;
+  else if (step === 1) {
+    idx = keep + 1;
+    if (idx >= n) { if (wrap) { idx = 0; wrapped = 1; } else idx = n - 1; }
+  } else {
+    idx = keep < 0 ? n - 1 : keep - 1;
+    if (idx < 0) { if (wrap) { idx = n - 1; wrapped = 1; } else idx = 0; }
+  }
+  if (idx >= 0) {
+    marks[idx].classList.add('cur');
+    if (step !== 0) marks[idx].scrollIntoView({block: 'center'});
+  }
+  return (idx + 1) + '|' + n + '|' + wrapped;
+};
+
 // Tell the app how far the page is scrolled (0 to 1) so the editor can follow.
 (function () {
   var pending = false;
@@ -238,6 +294,46 @@ def system_theme():
     return _SYSTEM_THEME
 
 
+# ---------------------------------------------------------------------- search helpers
+# Pure functions on plain strings so they can be tested without GTK. Positions are
+# character offsets, which are what GtkTextBuffer uses too.
+def _search_pattern(query, match_case):
+    return re.compile(re.escape(query), 0 if match_case else re.IGNORECASE)
+
+
+def find_all(text, query, match_case=False):
+    """Every non-overlapping match as (start, end)."""
+    if not query:
+        return []
+    return [m.span() for m in _search_pattern(query, match_case).finditer(text)]
+
+
+def find_next(text, query, pos, match_case=False, wrap=True):
+    """First match starting at or after pos: (start, end, wrapped) or None."""
+    if not query:
+        return None
+    pat = _search_pattern(query, match_case)
+    m = pat.search(text, pos)
+    if m:
+        return m.start(), m.end(), False
+    if wrap:
+        m = pat.search(text, 0)
+        if m:
+            return m.start(), m.end(), True
+    return None
+
+
+def find_prev(text, query, pos, match_case=False, wrap=True):
+    """Last match ending at or before pos: (start, end, wrapped) or None."""
+    spans = find_all(text, query, match_case)
+    before = [sp for sp in spans if sp[1] <= pos]
+    if before:
+        return before[-1][0], before[-1][1], False
+    if wrap and spans:
+        return spans[-1][0], spans[-1][1], True
+    return None
+
+
 class PlainPreview(Gtk.ScrolledWindow):
     """Fallback preview (no WebKit): headings, bold/italic, code, lists, quotes."""
 
@@ -261,6 +357,12 @@ class PlainPreview(Gtk.ScrolledWindow):
         buf.create_tag("italic", style=Pango.Style.ITALIC)
         buf.create_tag("code", family="monospace", background="#88888833")
         buf.create_tag("quote", style=Pango.Style.ITALIC, left_margin=24)
+        buf.create_tag("hit")
+        self._query = ""
+        self._case = False
+        self._cur = -1
+        self._hits = []
+        self.search_cb = None  # called with "index|count|wrapped"
 
     _inline = re.compile(r"(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*|_[^_]+_)")
 
@@ -281,7 +383,53 @@ class PlainPreview(Gtk.ScrolledWindow):
                 buf.insert(buf.get_end_iter(), part)
 
     def set_colors(self, bg, fg, link):
-        pass  # a GtkTextView already follows the GTK theme
+        # The text itself follows the GTK theme; only the search highlight needs colors.
+        tag = self.view.get_buffer().get_tag_table().lookup("hit")
+        tag.set_property("background-rgba", fg)
+        tag.set_property("foreground-rgba", bg)
+
+    def _text(self):
+        buf = self.view.get_buffer()
+        return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+
+    def _rehighlight(self):
+        buf = self.view.get_buffer()
+        tag = buf.get_tag_table().lookup("hit")
+        buf.remove_tag(tag, buf.get_start_iter(), buf.get_end_iter())
+        self._hits = find_all(self._text(), self._query, self._case)
+        for s, e in self._hits[:20000]:
+            buf.apply_tag(tag, buf.get_iter_at_offset(s), buf.get_iter_at_offset(e))
+
+    def _report(self, wrapped=False):
+        if self.search_cb:
+            self.search_cb("%d|%d|%d" % (self._cur + 1, len(self._hits), 1 if wrapped else 0))
+
+    def set_search(self, query, case):
+        self._query, self._case, self._cur = query, case, -1
+        self._rehighlight()
+        self._report()
+
+    def search_step(self, forward, wrap, first=False):
+        n = len(self._hits)
+        if not n:
+            self._report()
+            return
+        wrapped = False
+        if first:
+            self._cur = 0
+        elif forward:
+            self._cur += 1
+            if self._cur >= n:
+                self._cur, wrapped = (0, True) if wrap else (n - 1, False)
+        else:
+            self._cur = n - 1 if self._cur < 0 else self._cur - 1
+            if self._cur < 0:
+                self._cur, wrapped = (n - 1, True) if wrap else (0, False)
+        buf = self.view.get_buffer()
+        s, e = self._hits[self._cur]
+        buf.select_range(buf.get_iter_at_offset(s), buf.get_iter_at_offset(e))
+        self.view.scroll_to_mark(buf.get_insert(), 0.15, False, 0, 0)
+        self._report(wrapped)
 
     def set_scroll_fraction(self, frac):
         adj_set_fraction(self.get_vadjustment(), frac)
@@ -310,6 +458,8 @@ class PlainPreview(Gtk.ScrolledWindow):
             line = re.sub(r"^(\s*)[-*+]\s+", r"\1\u2022 ", line)
             self._insert_inline(buf, line)
             buf.insert(buf.get_end_iter(), "\n")
+        self._cur = -1
+        self._rehighlight()
 
 
 class WebPreview(Gtk.ScrolledWindow):
@@ -331,6 +481,9 @@ class WebPreview(Gtk.ScrolledWindow):
         self._base = None
         self._pending = ""
         self._colors = None
+        self._query = ""
+        self._case = False
+        self.search_cb = None  # called with "index|count|wrapped"
         self.web.connect("load-changed", self._on_load_changed)
         self.web.connect("decide-policy", self._on_policy)
 
@@ -393,7 +546,35 @@ class WebPreview(Gtk.ScrolledWindow):
                 )
             )
         js += "document.getElementById('c').innerHTML = %s;" % json.dumps(html)
+        if self._query:
+            js += self._search_js(0, True)
         self.web.run_javascript(js, None, None, None)
+
+    def _search_js(self, step, wrap):
+        return "maderpSearch(%s,%s,%d,%s);" % (
+            json.dumps(self._query), json.dumps(self._case), step, json.dumps(bool(wrap))
+        )
+
+    def _run_search(self, step, wrap):
+        if not self._loaded:
+            return
+        self.web.run_javascript(self._search_js(step, wrap), None, self._on_search_done, None)
+
+    def _on_search_done(self, web, result, _data):
+        try:
+            res = web.run_javascript_finish(result)
+            raw = res.get_js_value().to_string()
+        except Exception:
+            return
+        if self.search_cb:
+            self.search_cb(raw)
+
+    def set_search(self, query, case):
+        self._query, self._case = query, case
+        self._run_search(0, True)
+
+    def search_step(self, forward, wrap, first=False):
+        self._run_search(2 if first else (1 if forward else -1), wrap)
 
     def render(self, text, base_dir=None):
         html = md_to_html(text)
@@ -545,6 +726,16 @@ class EditorWindow(Gtk.Window):
         file_root.set_submenu(file_menu)
         bar.append(file_root)
 
+        # Edit
+        edit_menu = Gtk.Menu()
+        self._item(edit_menu, "_Find...", lambda *_: self._show_find(False), "<Primary>f")
+        self._item(edit_menu, "_Replace...", lambda *_: self._show_find(True), "<Primary>h")
+        self._item(edit_menu, "Find _Next", lambda *_: self._find_step(True), "F3")
+        self._item(edit_menu, "Find _Previous", lambda *_: self._find_step(False), "<Shift>F3")
+        edit_root = Gtk.MenuItem.new_with_mnemonic("_Edit")
+        edit_root.set_submenu(edit_menu)
+        bar.append(edit_root)
+
         # View
         view_menu = Gtk.Menu()
         self.mode_edit = Gtk.RadioMenuItem.new_with_mnemonic(None, "_Markdown")
@@ -615,6 +806,267 @@ class EditorWindow(Gtk.Window):
         help_root.set_submenu(help_menu)
         bar.append(help_root)
         return bar
+
+    # ------------------------------------------------------------------ find and replace
+    def _ensure_find_win(self):
+        if getattr(self, "_find_win", None) is not None:
+            return
+        win = Gtk.Window(title="Find", transient_for=self, destroy_with_parent=True)
+        win.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+        win.set_resizable(False)
+        win.set_border_width(10)
+        grid = Gtk.Grid(row_spacing=8, column_spacing=8)
+        win.add(grid)
+
+        grid.attach(Gtk.Label(label="Find:", xalign=1), 0, 0, 1, 1)
+        self.find_entry = Gtk.Entry(width_chars=32, activates_default=False)
+        self.find_entry.set_hexpand(True)
+        grid.attach(self.find_entry, 1, 0, 1, 1)
+        prev_btn = Gtk.Button.new_with_mnemonic("_Previous")
+        next_btn = Gtk.Button.new_with_mnemonic("_Next")
+        box = Gtk.Box(spacing=6)
+        box.pack_start(prev_btn, False, False, 0)
+        box.pack_start(next_btn, False, False, 0)
+        grid.attach(box, 2, 0, 1, 1)
+
+        self.replace_label = Gtk.Label(label="Replace with:", xalign=1)
+        self.replace_entry = Gtk.Entry(width_chars=32)
+        self.replace_btn = Gtk.Button.new_with_mnemonic("Re_place")
+        self.replace_all_btn = Gtk.Button.new_with_mnemonic("Replace _All")
+        rbox = Gtk.Box(spacing=6)
+        rbox.pack_start(self.replace_btn, False, False, 0)
+        rbox.pack_start(self.replace_all_btn, False, False, 0)
+        self._replace_widgets = (self.replace_label, self.replace_entry, rbox)
+        grid.attach(self.replace_label, 0, 1, 1, 1)
+        grid.attach(self.replace_entry, 1, 1, 1, 1)
+        grid.attach(rbox, 2, 1, 1, 1)
+
+        opts = Gtk.Box(spacing=14)
+        self.replace_check = Gtk.CheckButton.new_with_mnemonic("Re_place mode")
+        self.wrap_check = Gtk.CheckButton.new_with_mnemonic("_Wrap around")
+        self.wrap_check.set_active(True)
+        self.case_check = Gtk.CheckButton.new_with_mnemonic("Match _case")
+        for w in (self.replace_check, self.wrap_check, self.case_check):
+            opts.pack_start(w, False, False, 0)
+        grid.attach(opts, 1, 2, 2, 1)
+
+        self.find_status = Gtk.Label(label="", xalign=0)
+        self.find_status.get_style_context().add_class("dim-label")
+        grid.attach(self.find_status, 1, 3, 1, 1)
+        close_btn = Gtk.Button.new_with_mnemonic("_Close")
+        grid.attach(close_btn, 2, 3, 1, 1)
+
+        self._find_win = win
+        self._search_source = 0
+        self._matches = []
+        self.buffer.connect("changed", self._on_search_buffer_changed)
+
+        next_btn.connect("clicked", lambda *_: self._find_step(True))
+        prev_btn.connect("clicked", lambda *_: self._find_step(False))
+        close_btn.connect("clicked", lambda *_: win.hide())
+        self.replace_btn.connect("clicked", lambda *_: self._replace_current())
+        self.replace_all_btn.connect("clicked", lambda *_: self._replace_all())
+        self.replace_check.connect("toggled", lambda *_: self._sync_replace_ui())
+        self.case_check.connect("toggled", lambda *_: self._on_query_changed())
+        self.find_entry.connect("changed", lambda *_: self._on_query_changed())
+        self.find_entry.connect("activate", lambda *_: self._find_step(True))
+        self.replace_entry.connect("activate", lambda *_: self._replace_current())
+        win.connect("key-press-event", self._on_find_key)
+        win.connect("delete-event", lambda w, *_: (w.hide(), True)[1])
+        win.connect("hide", lambda *_: (self._clear_search_highlight(), self.preview.set_search("", False)))
+        self._sync_replace_ui()
+
+    def _sync_replace_ui(self):
+        # Replace only edits the Markdown source, so it is off while only the preview shows.
+        can = self.view_mode != "preview"
+        self.replace_check.set_sensitive(can)
+        self.replace_check.set_tooltip_text(
+            None if can else "Replace works in the editor. Switch to Markdown or a split view."
+        )
+        on = self.replace_check.get_active() and can
+        for w in self._replace_widgets:
+            w.set_visible(on)
+            w.set_no_show_all(True)
+        self._find_win.set_title("Find and Replace" if on else "Find")
+        self._find_win.resize(1, 1)
+
+    def _on_find_key(self, _win, event):
+        if event.keyval == Gdk.KEY_Escape:
+            self._find_win.hide()
+            self.textview.grab_focus()
+            return True
+        if event.keyval in (Gdk.KEY_F3, Gdk.KEY_Return) and event.state & Gdk.ModifierType.SHIFT_MASK:
+            self._find_step(False)
+            return True
+        if event.keyval == Gdk.KEY_F3:
+            self._find_step(True)
+            return True
+        return False
+
+    def _show_find(self, replace):
+        self._ensure_find_win()
+        self.replace_check.set_active(replace)
+        self._sync_replace_ui()
+        bounds = self.buffer.get_selection_bounds()
+        if bounds:
+            picked = self.buffer.get_text(bounds[0], bounds[1], False)
+            if picked and "\n" not in picked:
+                self.find_entry.set_text(picked)
+        self._find_win.show_all()
+        self._sync_replace_ui()
+        self._find_win.present()
+        on = replace and self.view_mode != "preview"
+        (self.replace_entry if on and self.find_entry.get_text() else self.find_entry).grab_focus()
+        self._search_refresh()
+        if replace and not on:
+            self.find_status.set_text("Replace works in the editor, not the preview")
+
+    def _search_text(self):
+        return self.buffer.get_text(self.buffer.get_start_iter(), self.buffer.get_end_iter(), True)
+
+    def _search_opts(self):
+        return self.find_entry.get_text(), self.case_check.get_active(), self.wrap_check.get_active()
+
+    def _update_search_tag(self, bg, fg):
+        """Matches use the editor colors swapped: text color as background, background as text."""
+        table = self.buffer.get_tag_table()
+        tag = table.lookup("maderp-match")
+        if tag is None:
+            tag = self.buffer.create_tag("maderp-match")
+        tag.set_property("background-rgba", fg)
+        tag.set_property("foreground-rgba", bg)
+
+    def _clear_search_highlight(self):
+        tag = self.buffer.get_tag_table().lookup("maderp-match")
+        if tag is not None:
+            self.buffer.remove_tag(tag, self.buffer.get_start_iter(), self.buffer.get_end_iter())
+
+    def _search_refresh(self):
+        """Re-highlight every match and update the count."""
+        self._search_source = 0
+        if getattr(self, "_find_win", None) is None or not self._find_win.get_visible():
+            return False
+        if self.buffer.get_tag_table().lookup("maderp-match") is None:
+            self._update_search_tag(*self._editor_colors())
+        self._clear_search_highlight()
+        query, case, _wrap = self._search_opts()
+        # The preview is highlighted too whenever it is on screen.
+        self.preview.search_cb = self._on_preview_search
+        self.preview.set_search(query if self._previewing() else "", case)
+        self._matches = find_all(self._search_text(), query, case)
+        tag = self.buffer.get_tag_table().lookup("maderp-match")
+        for s, e in self._matches[:20000]:
+            self.buffer.apply_tag(
+                tag, self.buffer.get_iter_at_offset(s), self.buffer.get_iter_at_offset(e)
+            )
+        if self.view_mode != "preview":
+            self._set_status()
+        return False
+
+    def _on_preview_search(self, raw):
+        """Result from the preview's find; it only owns the status line in preview mode."""
+        if self.view_mode != "preview" or not self.find_entry.get_text():
+            return
+        try:
+            idx, n, wrapped = (int(x) for x in raw.split("|"))
+        except ValueError:
+            return
+        if n == 0:
+            msg = "No matches"
+        else:
+            msg = f"{idx} of {n}" if idx else f"{n} match" + ("" if n == 1 else "es")
+        self.find_status.set_text(msg + ("  (wrapped around)" if wrapped else ""))
+
+    def _set_status(self, note=""):
+        query = self.find_entry.get_text()
+        n = len(self._matches)
+        if not query:
+            msg = ""
+        elif n == 0:
+            msg = "No matches"
+        else:
+            bounds = self.buffer.get_selection_bounds()
+            idx = None
+            if bounds:
+                start = bounds[0].get_offset()
+                for i, (s, _e) in enumerate(self._matches):
+                    if s == start:
+                        idx = i + 1
+                        break
+            msg = f"{idx} of {n}" if idx else f"{n} match" + ("" if n == 1 else "es")
+        self.find_status.set_text(f"{msg}  {note}".strip())
+
+    def _on_search_buffer_changed(self, _buf):
+        if self._search_source == 0 and self._find_win.get_visible():
+            self._search_source = GLib.idle_add(self._search_refresh)
+
+    def _on_query_changed(self):
+        self._search_refresh()
+        self._find_step(True, incremental=True)
+
+    def _find_step(self, forward, incremental=False):
+        if getattr(self, "_find_win", None) is None:
+            self._show_find(False)
+            return
+        query, case, wrap = self._search_opts()
+        if not query:
+            self._set_status()
+            return
+        if self.view_mode == "preview":
+            self.preview.search_cb = self._on_preview_search
+            self.preview.search_step(forward, wrap, first=incremental)
+            return
+        bounds = self.buffer.get_selection_bounds()
+        if bounds:
+            pos = bounds[0].get_offset() if (incremental or not forward) else bounds[1].get_offset()
+        else:
+            pos = self.buffer.get_iter_at_mark(self.buffer.get_insert()).get_offset()
+        text = self._search_text()
+        fn = find_next if forward else find_prev
+        hit = fn(text, query, pos, case, wrap)
+        if hit is None:
+            self._set_status("(wrap around is off)" if not wrap and self._matches else "")
+            return
+        s, e, wrapped = hit
+        self.buffer.select_range(self.buffer.get_iter_at_offset(s), self.buffer.get_iter_at_offset(e))
+        self.textview.scroll_to_mark(self.buffer.get_insert(), 0.15, False, 0, 0)
+        self._set_status("(wrapped around)" if wrapped else "")
+
+    def _replace_current(self):
+        query, case, _wrap = self._search_opts()
+        if not query or self.view_mode == "preview":
+            return
+        bounds = self.buffer.get_selection_bounds()
+        if bounds:
+            picked = self.buffer.get_text(bounds[0], bounds[1], False)
+            same = picked == query if case else picked.casefold() == query.casefold()
+            if same:
+                buf = self.buffer
+                buf.begin_user_action()
+                start = bounds[0].get_offset()
+                buf.delete(bounds[0], bounds[1])
+                buf.insert(buf.get_iter_at_offset(start), self.replace_entry.get_text())
+                buf.end_user_action()
+        self._find_step(True)
+
+    def _replace_all(self):
+        query, case, _wrap = self._search_opts()
+        if self.view_mode == "preview":
+            return
+        matches = find_all(self._search_text(), query, case)
+        if not matches:
+            self._set_status()
+            return
+        repl = self.replace_entry.get_text()
+        buf = self.buffer
+        buf.begin_user_action()
+        for s, e in reversed(matches):  # back to front so earlier offsets stay valid
+            buf.delete(buf.get_iter_at_offset(s), buf.get_iter_at_offset(e))
+            buf.insert(buf.get_iter_at_offset(s), repl)
+        buf.end_user_action()
+        self._search_refresh()
+        n = len(matches)
+        self.find_status.set_text(f"Replaced {n} match" + ("" if n == 1 else "es"))
 
     # ------------------------------------------------------------------ fonts
     def _apply_font(self):
@@ -792,6 +1244,9 @@ class EditorWindow(Gtk.Window):
             link = fg
         self.preview.set_colors(bg, fg, link)
         self._update_gutter_colors(bg, fg)
+        self._update_search_tag(bg, fg)
+        if getattr(self, "_find_win", None) is not None and self._find_win.get_visible():
+            self._search_refresh()
         return False
 
     # ------------------------------------------------------------------ modes
@@ -820,6 +1275,9 @@ class EditorWindow(Gtk.Window):
             GLib.idle_add(self._center_split)
             GLib.timeout_add(350, self._sync_from_editor)
         self._update_mode_button()
+        if getattr(self, "_find_win", None) is not None and self._find_win.get_visible():
+            self._sync_replace_ui()
+            self._search_refresh()
         if preview_shown:
             self._render_now()
         if editor_shown:

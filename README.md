@@ -16,6 +16,7 @@ Day to day, that means:
 - Edit, preview, or split the window in two (edit and preview). Horizontal or vertical modes.
 - Select the font for the editor view.
 - Optional line numbers, if toggled.
+- Find and replace, from the Edit menu. Every match is highlighted in the editor's colors swapped, so it stands out on any theme. Find works in the preview too, and in a split view both panes are highlighted. Replace only edits the Markdown, so it isn't available in the preview-only view. Wrap-around search is a toggle in the dialog.
 - In a split view, scrolling one pane scrolls the other, so the editor and preview stay in roughly the same place. You can turn that off in the View menu.
 - Follows your GTK theme, so a dark desktop gets a dark editor and a dark preview. If you want to force dark or flashbang, there's a View menu option.
 - One window per file. If you click a file twice in a file manager (Nemo?), it focuses the window that's already open instead of opening a second one.
@@ -58,7 +59,7 @@ python3 maderp.py notes.md
 If you choose to install using `maderp_X.Y.Z_all.deb`, apt pulls in the packages above for you:
 
 ```
-sudo apt install ./dist/maderp_0.11.2_all.deb
+sudo apt install ./dist/maderp_0.12.1_all.deb
 ```
 
 The `./` matters. Without it apt goes looking for a package by that name in the repositories and won't find it. The package installs under `/usr` instead of `/usr/local`, so don't use it alongside the `install.sh` version. If you already ran `install.sh`, run `sudo ./install.sh -u` first. To remove the package later:
@@ -82,10 +83,15 @@ Keyboard shortcuts:
 | Ctrl+S | Save |
 | Ctrl+Shift+S | Save as |
 | Ctrl+Q | Quit |
+| Ctrl+F | Find |
+| Ctrl+H | Find and replace |
+| F3 / Shift+F3 | Next / previous match |
 | Ctrl+1 | Markdown editor |
 | Ctrl+2 | Preview |
 | Ctrl+3 | Split, editor above preview |
 | Ctrl+4 | Split, editor beside preview |
+
+The Edit menu has Find and Replace. They share one dialog: the Replace mode checkbox adds the replace row, and there are checkboxes for wrap around and match case. Enter jumps to the next match and Escape closes the dialog. In the preview-only view, next and previous step through the matches in the preview. In a split view they step through the editor, and the preview is highlighted alongside it. Searching is plain text, not regex.
 
 The View menu has the font chooser, the line numbers toggle, the scroll sync toggle and the theme setting. Help > About shows the version.
 

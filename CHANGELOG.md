@@ -2,6 +2,28 @@
 
 Versions follow semantic versioning. Each release is a zip named maderp-X.Y.Z.zip.
 
+## 0.12.1
+
+- Find now works in the preview. In the preview-only view, Next and Previous step
+  through the matches there. In a split view both panes are highlighted and
+  stepping follows the editor.
+- Preview matches use the same swapped colors as the editor, and the current
+  match gets an outline.
+- Replace is greyed out while only the preview is showing, since it edits the
+  Markdown source. It works in the editor and in either split view.
+- Search no longer switches you to the editor when you open the dialog.
+
+## 0.12.0
+
+- New Edit menu with Find (Ctrl+F), Replace (Ctrl+H), Find Next (F3) and
+  Find Previous (Shift+F3).
+- Find and replace share one dialog. A checkbox turns on the replace row, with
+  Replace and Replace All. Replace All is a single undo step.
+- All matches are highlighted with the editor's text and background colors
+  swapped, so it follows the theme. The match count shows in the dialog.
+- Wrap around and Match case are checkboxes in the dialog. Search is plain text.
+- If you search while in Preview, it switches to the editor first.
+
 ## 0.11.2
 
 - README replaced with the hand-edited version. Only the .deb file name in the
