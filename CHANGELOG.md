@@ -2,6 +2,14 @@
 
 Versions follow semantic versioning. Each release is a zip named maderp-X.Y.Z.zip.
 
+## 0.12.2
+
+- Makefile: removed the separate `tag` target. `make release` now does it all:
+  it checks for `gh`, refuses on uncommitted changes or if HEAD isn't pushed
+  to BRANCH yet, builds the .deb, creates and pushes the tag if it doesn't
+  exist, then publishes the GitHub release. If something fails after the tag
+  is pushed, running `make release` again picks up where it left off.
+
 ## 0.12.1
 
 - Find now works in the preview. In the preview-only view, Next and Previous step

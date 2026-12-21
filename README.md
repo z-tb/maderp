@@ -59,7 +59,7 @@ python3 maderp.py notes.md
 If you choose to install using `maderp_X.Y.Z_all.deb`, apt pulls in the packages above for you:
 
 ```
-sudo apt install ./dist/maderp_0.12.1_all.deb
+sudo apt install ./dist/maderp_0.12.2_all.deb
 ```
 
 The `./` matters. Without it apt goes looking for a package by that name in the repositories and won't find it. The package installs under `/usr` instead of `/usr/local`, so don't use it alongside the `install.sh` version. If you already ran `install.sh`, run `sudo ./install.sh -u` first. To remove the package later:

@@ -62,7 +62,7 @@ except ImportError:
     except ImportError:
         md_to_html = None
 
-__version__ = "0.12.1"
+__version__ = "0.12.2"
 APP_NAME = "maderp"
 APP_DESCRIPTION = "Markdown editor and previewer"
 REPO_URL = "https://github.com/z-tb/maderp"
