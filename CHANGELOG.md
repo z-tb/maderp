@@ -2,6 +2,44 @@
 
 Versions follow semantic versioning. Each release is a zip named maderp-X.Y.Z.zip.
 
+## 0.14.1
+
+- Fixed: typing a character and then undoing it left the file marked as needing a
+  save. The editor now remembers the text as it was last opened or saved, and the
+  unsaved flag (title star and the red save icon) is cleared whenever the text
+  matches it again.
+
+## 0.14.0
+
+- New save indicator in the status bar: a disk icon on a green background when
+  the file is saved, red when it has unsaved changes. Clicking it while red
+  saves the file, or opens Save As if it has no name yet. Clicking it while
+  green does nothing.
+
+## 0.13.0
+
+- Double-click a word in the editor or in the preview and every whole-word match
+  of it is highlighted in both panes, in the same swapped colors Find uses.
+  Clicking elsewhere so nothing is selected, or editing the text, clears it.
+  The match is case-insensitive.
+- If the Find dialog is open, double-clicking a word puts it in the Find box
+  instead, so there is only ever one set of highlights.
+
+## 0.12.4
+
+- Fixed: pressing F3 (or Shift+F3) after closing the Find dialog selected the
+  next match in the editor but left the preview without highlights. The dialog
+  now comes back (without taking focus) and every visible pane is highlighted.
+
+## 0.12.3
+
+- Added a test suite (`tests/`, run with `python3 -m pytest`). It covers the find
+  helpers, the settings file, theme switching, the version number against the
+  CHANGELOG, the install script syntax and a real `make deb` build. Smoke tests
+  that open a window skip themselves when there is no display.
+- Added a GitHub Actions workflow (`.github/workflows/ci.yml`) that runs the
+  tests on every push and pull request.
+
 ## 0.12.2
 
 - Makefile: removed the separate `tag` target. `make release` now does it all:

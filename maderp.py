@@ -62,7 +62,7 @@ except ImportError:
     except ImportError:
         md_to_html = None
 
-__version__ = "0.12.2"
+__version__ = "0.14.1"
 APP_NAME = "maderp"
 APP_DESCRIPTION = "Markdown editor and previewer"
 REPO_URL = "https://github.com/z-tb/maderp"
@@ -79,6 +79,13 @@ DEFAULT_CONFIG = {
     "window": {},  # last size and position: width, height, x, y, maximized
     "view_mode": "markdown",  # markdown | preview | split-v | split-h
 }
+
+SAVE_BUTTON_CSS = """
+button.maderp-save { background-image: none; border-radius: 4px; padding: 0 6px;
+                     min-height: 0; min-width: 0; }
+button.maderp-saved { background-color: #2e7d32; }
+button.maderp-dirty { background-color: #c62828; }
+"""
 
 PAGE_TEMPLATE = """<!doctype html>
 <html><head><meta charset="utf-8">
@@ -108,7 +115,7 @@ PAGE_TEMPLATE = """<!doctype html>
 <script>
 // Find in page. Wraps every match in <mark class="mhit"> (swapped page colors) and returns
 // "index|count|wrapped". step: 0 keep the current match, 1 next, -1 previous, 2 first.
-window.maderpSearch = function (q, cs, step, wrap) {
+window.maderpSearch = function (q, cs, step, wrap, whole) {
   var root = document.getElementById('c');
   var keep = -1;
   Array.prototype.slice.call(root.querySelectorAll('mark.mhit')).forEach(function (m, i) {
@@ -118,7 +125,15 @@ window.maderpSearch = function (q, cs, step, wrap) {
     p.normalize();
   });
   if (!q) return '0|0|0';
-  var re = new RegExp(q.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&'), cs ? 'g' : 'gi');
+  var esc = q.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');
+  var flags = cs ? 'g' : 'gi';
+  var re;
+  if (whole) {
+    try { re = new RegExp('(?<![\\\\p{L}\\\\p{N}_])' + esc + '(?![\\\\p{L}\\\\p{N}_])', flags + 'u'); }
+    catch (e) { re = new RegExp('\\\\b' + esc + '\\\\b', flags); }
+  } else {
+    re = new RegExp(esc, flags);
+  }
   var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
   var nodes = [];
   while (walker.nextNode()) nodes.push(walker.currentNode);
@@ -159,6 +174,19 @@ window.maderpSearch = function (q, cs, step, wrap) {
   }
   return (idx + 1) + '|' + n + '|' + wrapped;
 };
+
+// Double-clicking a word tells the app, which highlights it everywhere. A click that
+// leaves nothing selected clears that highlight again.
+(function () {
+  function post(t) { try { window.webkit.messageHandlers.word.postMessage(t); } catch (e) {} }
+  document.addEventListener('dblclick', function () {
+    var t = String(window.getSelection()).trim();
+    if (/^[\\p{L}\\p{N}_]+$/u.test(t)) post(t);
+  });
+  document.addEventListener('click', function () {
+    if (window.getSelection().isCollapsed) post('');
+  });
+})();
 
 // Tell the app how far the page is scrolled (0 to 1) so the editor can follow.
 (function () {
@@ -297,15 +325,18 @@ def system_theme():
 # ---------------------------------------------------------------------- search helpers
 # Pure functions on plain strings so they can be tested without GTK. Positions are
 # character offsets, which are what GtkTextBuffer uses too.
-def _search_pattern(query, match_case):
-    return re.compile(re.escape(query), 0 if match_case else re.IGNORECASE)
+def _search_pattern(query, match_case, whole=False):
+    body = re.escape(query)
+    if whole:
+        body = r"(?<!\w)" + body + r"(?!\w)"  # whole words only
+    return re.compile(body, 0 if match_case else re.IGNORECASE)
 
 
-def find_all(text, query, match_case=False):
+def find_all(text, query, match_case=False, whole=False):
     """Every non-overlapping match as (start, end)."""
     if not query:
         return []
-    return [m.span() for m in _search_pattern(query, match_case).finditer(text)]
+    return [m.span() for m in _search_pattern(query, match_case, whole).finditer(text)]
 
 
 def find_next(text, query, pos, match_case=False, wrap=True):
@@ -362,7 +393,11 @@ class PlainPreview(Gtk.ScrolledWindow):
         self._case = False
         self._cur = -1
         self._hits = []
+        self._whole = False
         self.search_cb = None  # called with "index|count|wrapped"
+        self.word_cb = None    # called with a double-clicked word, or "" when it is deselected
+        self.view.connect("button-press-event", self._on_press)
+        buf.connect("notify::has-selection", self._on_has_selection)
 
     _inline = re.compile(r"(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*|_[^_]+_)")
 
@@ -388,6 +423,21 @@ class PlainPreview(Gtk.ScrolledWindow):
         tag.set_property("background-rgba", fg)
         tag.set_property("foreground-rgba", bg)
 
+    def _on_press(self, _view, event):
+        if event.type == Gdk.EventType._2BUTTON_PRESS and event.button == 1:
+            GLib.idle_add(self._picked_word)
+        return False
+
+    def _picked_word(self):
+        bounds = self.view.get_buffer().get_selection_bounds()
+        if bounds and self.word_cb:
+            self.word_cb(self.view.get_buffer().get_text(bounds[0], bounds[1], False))
+        return False
+
+    def _on_has_selection(self, buf, _pspec):
+        if not buf.get_has_selection() and self.word_cb:
+            self.word_cb("")
+
     def _text(self):
         buf = self.view.get_buffer()
         return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
@@ -396,7 +446,7 @@ class PlainPreview(Gtk.ScrolledWindow):
         buf = self.view.get_buffer()
         tag = buf.get_tag_table().lookup("hit")
         buf.remove_tag(tag, buf.get_start_iter(), buf.get_end_iter())
-        self._hits = find_all(self._text(), self._query, self._case)
+        self._hits = find_all(self._text(), self._query, self._case, self._whole)
         for s, e in self._hits[:20000]:
             buf.apply_tag(tag, buf.get_iter_at_offset(s), buf.get_iter_at_offset(e))
 
@@ -404,8 +454,8 @@ class PlainPreview(Gtk.ScrolledWindow):
         if self.search_cb:
             self.search_cb("%d|%d|%d" % (self._cur + 1, len(self._hits), 1 if wrapped else 0))
 
-    def set_search(self, query, case):
-        self._query, self._case, self._cur = query, case, -1
+    def set_search(self, query, case, whole=False):
+        self._query, self._case, self._whole, self._cur = query, case, whole, -1
         self._rehighlight()
         self._report()
 
@@ -472,6 +522,8 @@ class WebPreview(Gtk.ScrolledWindow):
             manager = WebKit2.UserContentManager()
             manager.register_script_message_handler("scroll")
             manager.connect("script-message-received::scroll", self._on_scroll_message)
+            manager.register_script_message_handler("word")
+            manager.connect("script-message-received::word", self._on_word_message)
             self.web = WebKit2.WebView.new_with_user_content_manager(manager)
         except Exception:
             self.web = WebKit2.WebView()  # no scroll reports from the page; editor still drives it
@@ -483,7 +535,9 @@ class WebPreview(Gtk.ScrolledWindow):
         self._colors = None
         self._query = ""
         self._case = False
+        self._whole = False
         self.search_cb = None  # called with "index|count|wrapped"
+        self.word_cb = None    # called with a double-clicked word, or "" when it is deselected
         self.web.connect("load-changed", self._on_load_changed)
         self.web.connect("decide-policy", self._on_policy)
 
@@ -496,6 +550,15 @@ class WebPreview(Gtk.ScrolledWindow):
             return
         if self.scroll_cb:
             self.scroll_cb(frac)
+
+    def _on_word_message(self, _manager, message):
+        value = message.get_js_value() if hasattr(message, "get_js_value") else message
+        try:
+            word = value.to_string()
+        except Exception:
+            return
+        if self.word_cb:
+            self.word_cb(word)
 
     def set_scroll_fraction(self, frac):
         if self._loaded:
@@ -551,8 +614,9 @@ class WebPreview(Gtk.ScrolledWindow):
         self.web.run_javascript(js, None, None, None)
 
     def _search_js(self, step, wrap):
-        return "maderpSearch(%s,%s,%d,%s);" % (
-            json.dumps(self._query), json.dumps(self._case), step, json.dumps(bool(wrap))
+        return "maderpSearch(%s,%s,%d,%s,%s);" % (
+            json.dumps(self._query), json.dumps(self._case), step, json.dumps(bool(wrap)),
+            json.dumps(self._whole),
         )
 
     def _run_search(self, step, wrap):
@@ -569,8 +633,8 @@ class WebPreview(Gtk.ScrolledWindow):
         if self.search_cb:
             self.search_cb(raw)
 
-    def set_search(self, query, case):
-        self._query, self._case = query, case
+    def set_search(self, query, case, whole=False):
+        self._query, self._case, self._whole = query, case, whole
         self._run_search(0, True)
 
     def search_step(self, forward, wrap, first=False):
@@ -599,6 +663,7 @@ class EditorWindow(Gtk.Window):
         system_theme()  # remember what the desktop uses before we change anything
         self.filename = None
         self.modified = False
+        self._saved_text = ""  # buffer text at the last open or save; see _mark_saved
         self.view_mode = "markdown"  # markdown | preview | split-v | split-h
         self._ignore_editor_until = 0.0   # scroll-sync guards, see _on_editor_scrolled
         self._ignore_preview_until = 0.0
@@ -637,6 +702,13 @@ class EditorWindow(Gtk.Window):
             if md_to_html is None and WebKit2 is not None:
                 pass  # WebKit present but no markdown lib: plain fallback still works
 
+        # Double-click a word in either pane to highlight it everywhere (see _on_word_picked).
+        self._word = ""
+        self._quiet_query = False
+        self.preview.word_cb = self._on_word_picked
+        self.textview.connect("button-press-event", self._on_editor_press)
+        self.buffer.connect("notify::has-selection", self._on_selection_changed)
+
         # Both panes live in one Gtk.Paned. Single-pane modes hide one child (GTK then gives
         # the other all the room and no divider); split modes show both.
         self.paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
@@ -657,6 +729,18 @@ class EditorWindow(Gtk.Window):
         # (clicking it then returns to the normal single editor). In the group, the
         # active layout is lit and the others are dimmed.
         controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        # Save indicator: green when the file matches what is on disk, red when it has
+        # unsaved changes. Clicking it while red saves (Save As for an untitled file).
+        self.save_btn = self._emoji_button("\U0001F4BE", self._on_save_btn)  # floppy disk
+        self.save_btn.set_relief(Gtk.ReliefStyle.NORMAL)
+        self.save_btn.get_style_context().add_class("maderp-save")
+        provider = Gtk.CssProvider()
+        provider.load_from_data(SAVE_BUTTON_CSS.encode())
+        self.save_btn.get_style_context().add_provider(
+            provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        controls.pack_start(self.save_btn, False, False, 0)
+        controls.pack_start(self._group_divider(), False, False, 6)
         self.mode_btn = self._emoji_button("\U0001F4DD", self._on_mode_btn)  # memo
         controls.pack_start(self.mode_btn, False, False, 0)
         controls.pack_start(self._group_divider(), False, False, 6)
@@ -676,6 +760,7 @@ class EditorWindow(Gtk.Window):
         self.connect("window-state-event", self._on_window_state)
 
         self._update_mode_button()
+        self._update_save_button()
         self._ln = None
         self._ln_fg = self._ln_hi = "#888888"
         self._setup_line_numbers()
@@ -903,7 +988,60 @@ class EditorWindow(Gtk.Window):
             return True
         return False
 
+    # ---- double-click word highlight
+    def _on_editor_press(self, _view, event):
+        if event.type == Gdk.EventType._2BUTTON_PRESS and event.button == 1:
+            GLib.idle_add(self._editor_word_picked)
+        return False
+
+    def _editor_word_picked(self):
+        bounds = self.buffer.get_selection_bounds()
+        if bounds:
+            self._on_word_picked(self.buffer.get_text(bounds[0], bounds[1], False))
+        return False
+
+    def _on_selection_changed(self, buf, _pspec):
+        if not buf.get_has_selection():
+            self._word_clear()
+
+    def _on_word_picked(self, text):
+        """A word was double-clicked in the editor or the preview ("" means it was deselected)."""
+        text = text.strip()
+        if not text:
+            self._word_clear()
+            return
+        if not re.fullmatch(r"\w+", text):
+            return
+        if getattr(self, "_find_win", None) is not None and self._find_win.get_visible():
+            # The Find dialog is open: let it carry the word, so there is one set of highlights.
+            self._quiet_query = True
+            self.find_entry.set_text(text)
+            self._quiet_query = False
+            return
+        self._word = text
+        if self.buffer.get_tag_table().lookup("maderp-match") is None:
+            self._update_search_tag(*self._editor_colors())
+        self._clear_search_highlight()
+        tag = self.buffer.get_tag_table().lookup("maderp-match")
+        for s, e in find_all(self._search_text_plain(), text, False, True)[:20000]:
+            self.buffer.apply_tag(
+                tag, self.buffer.get_iter_at_offset(s), self.buffer.get_iter_at_offset(e)
+            )
+        if self._previewing():
+            self.preview.set_search(text, False, True)
+
+    def _word_clear(self):
+        if not self._word:
+            return
+        self._word = ""
+        self._clear_search_highlight()
+        self.preview.set_search("", False)
+
+    def _search_text_plain(self):
+        return self.buffer.get_text(self.buffer.get_start_iter(), self.buffer.get_end_iter(), True)
+
     def _show_find(self, replace):
+        self._word_clear()
         self._ensure_find_win()
         self.replace_check.set_active(replace)
         self._sync_replace_ui()
@@ -1002,7 +1140,8 @@ class EditorWindow(Gtk.Window):
 
     def _on_query_changed(self):
         self._search_refresh()
-        self._find_step(True, incremental=True)
+        if not self._quiet_query:
+            self._find_step(True, incremental=True)
 
     def _find_step(self, forward, incremental=False):
         if getattr(self, "_find_win", None) is None:
@@ -1012,6 +1151,13 @@ class EditorWindow(Gtk.Window):
         if not query:
             self._set_status()
             return
+        self._word_clear()
+        if not self._find_win.get_visible():
+            # F3 with the dialog closed: bring the highlights back in every pane that is
+            # showing, so the preview isn't left out. The dialog is shown without grabbing focus.
+            self._find_win.show_all()
+            self._sync_replace_ui()
+            self._search_refresh()
         if self.view_mode == "preview":
             self.preview.search_cb = self._on_preview_search
             self.preview.search_step(forward, wrap, first=incremental)
@@ -1278,6 +1424,8 @@ class EditorWindow(Gtk.Window):
         if getattr(self, "_find_win", None) is not None and self._find_win.get_visible():
             self._sync_replace_ui()
             self._search_refresh()
+        elif self._word and preview_shown:
+            self.preview.set_search(self._word, False, True)
         if preview_shown:
             self._render_now()
         if editor_shown:
@@ -1387,8 +1535,23 @@ class EditorWindow(Gtk.Window):
         return False
 
     # ------------------------------------------------------------------ events
+    def _mark_saved(self):
+        """Remember the buffer as it is now as the saved state, so undoing back to it clears
+        the unsaved flag instead of leaving it set."""
+        self.modified = False
+        self._saved_text = self._buffer_text()
+
+    def _buffer_text(self):
+        start, end = self.buffer.get_bounds()
+        return self.buffer.get_text(start, end, True)
+
     def _on_changed(self, _buf):
-        self.modified = True
+        self._word_clear()  # the highlighted word's positions are stale after an edit
+        # Cheap length check first; only compare the text when the lengths agree.
+        saved = self._saved_text
+        self.modified = (
+            self.buffer.get_char_count() != len(saved) or self._buffer_text() != saved
+        )
         self._update_title()
         self._update_status()
         # Live update: debounce re-render while the preview is showing.
@@ -1400,6 +1563,22 @@ class EditorWindow(Gtk.Window):
     def _update_title(self):
         name = os.path.basename(self.filename) if self.filename else "Untitled"
         self.set_title("%s%s - %s" % ("*" if self.modified else "", name, APP_NAME))
+        self._update_save_button()
+
+    def _update_save_button(self):
+        btn = getattr(self, "save_btn", None)
+        if btn is None:
+            return
+        ctx = btn.get_style_context()
+        ctx.remove_class("maderp-saved" if self.modified else "maderp-dirty")
+        ctx.add_class("maderp-dirty" if self.modified else "maderp-saved")
+        btn.set_tooltip_text(
+            "Unsaved changes. Click to save (Ctrl+S)" if self.modified else "All changes saved"
+        )
+
+    def _on_save_btn(self, *_):
+        if self.modified:
+            self.on_save()
 
     def _update_status(self):
         it = self.buffer.get_iter_at_mark(self.buffer.get_insert())
@@ -1524,7 +1703,7 @@ class EditorWindow(Gtk.Window):
         self._replace_text(text)
         self.buffer.place_cursor(self.buffer.get_start_iter())
         self.filename = path
-        self.modified = False
+        self._mark_saved()
         self._update_title()
         self._update_status()
         if self._previewing():
@@ -1547,7 +1726,7 @@ class EditorWindow(Gtk.Window):
             return
         self._replace_text("")
         self.filename = None
-        self.modified = False
+        self._mark_saved()
         self._update_title()
         self._update_status()
         if self._previewing():
@@ -1612,7 +1791,7 @@ class EditorWindow(Gtk.Window):
             self._error("Could not save file", str(exc))
             return False
         self.filename = path
-        self.modified = False
+        self._mark_saved()
         self._update_title()
         return True
 

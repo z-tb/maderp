@@ -16,6 +16,7 @@ Day to day, that means:
 - Edit, preview, or split the window in two (edit and preview). Horizontal or vertical modes.
 - Select the font for the editor view.
 - Optional line numbers, if toggled.
+- Double-click a word in either pane and every other place it appears is highlighted, in the editor and the preview. Click elsewhere to clear it.
 - Find and replace, from the Edit menu. Every match is highlighted in the editor's colors swapped, so it stands out on any theme. Find works in the preview too, and in a split view both panes are highlighted. Replace only edits the Markdown, so it isn't available in the preview-only view. Wrap-around search is a toggle in the dialog.
 - In a split view, scrolling one pane scrolls the other, so the editor and preview stay in roughly the same place. You can turn that off in the View menu.
 - Follows your GTK theme, so a dark desktop gets a dark editor and a dark preview. If you want to force dark or flashbang, there's a View menu option.
@@ -59,7 +60,7 @@ python3 maderp.py notes.md
 If you choose to install using `maderp_X.Y.Z_all.deb`, apt pulls in the packages above for you:
 
 ```
-sudo apt install ./dist/maderp_0.12.2_all.deb
+sudo apt install ./dist/maderp_0.14.1_all.deb
 ```
 
 The `./` matters. Without it apt goes looking for a package by that name in the repositories and won't find it. The package installs under `/usr` instead of `/usr/local`, so don't use it alongside the `install.sh` version. If you already ran `install.sh`, run `sudo ./install.sh -u` first. To remove the package later:
@@ -71,6 +72,8 @@ sudo apt remove maderp
 ## Using it
 
 Run `maderp` or `maderp some-file.md`, or just click a Markdown file if you've set maderp as the default for `.md` files in Nemo (or other file manager).
+
+The disk icon at the left end of the status bar icons shows whether the file is saved: green when it is, red when it has changes. Click it while red to save.
 
 The row of icons in the lower right corner of the window controls the layout. The memo icon switches between editing and previewing, and it's lit while you're editing. The three icons next to it pick the layout: single pane, editor above preview, or editor beside preview. The active one is lit and the others are dimmed. Clicking the memo while in a split view takes you back to the plain editor.
 
@@ -106,6 +109,15 @@ A few things you might trip over:
 - Some window managers refuse to raise a window that was asked to come forward by another program. If re-opening an open file doesn't pop its window up, you might see the taskbar button flash instead.
 - It's GTK3 only. There's no GTK4 version.
 
+
+## Tests
+
+```
+sudo apt install python3-pytest xvfb
+python3 -m pytest
+```
+
+Most of the tests are plain logic and run anywhere. A few open a real window, so they need a display; on a headless box run `xvfb-run -a python3 -m pytest`. GitHub Actions runs the same thing on every push.
 
 ## Version history
 

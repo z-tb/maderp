@@ -2,3 +2,4 @@ build/
 *.deb
 __pycache__/
 dist/
+.pytest_cache/
