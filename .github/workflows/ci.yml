@@ -1,0 +1,30 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-gi gir1.2-gtk-3.0 gir1.2-gtksource-4 gir1.2-webkit2-4.1 \
+            python3-markdown-it python3-pytest xvfb make dpkg
+
+      - name: Syntax checks
+        run: |
+          python3 -m py_compile maderp.py
+          bash -n install.sh
+
+      - name: Tests (under a virtual display for the window tests)
+        env:
+          # WebKit's own sandbox doesn't work inside CI containers.
+          WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: "1"
+          WEBKIT_DISABLE_COMPOSITING_MODE: "1"
+        run: xvfb-run -a python3 -m pytest -v
